@@ -811,3 +811,203 @@ def test_overlay_after_sortby_on_file_raster(tmp_path: Path, gridded: bool) -> N
     )
     assert np.sum(out["coverage"].iloc[0]) * res * res == pytest.approx(polygon.area)
     assert list(out["values"].iloc[1]) == [1.0]
+
+
+def _geodesic_area(geometry: shapely.Geometry) -> float:
+    """Area of a lon/lat polygon on the WGS84 ellipsoid, in m².
+
+    Edges are densified so they follow the straight lon/lat edges of the
+    polygon, and parts are summed separately because pyproj areas are signed.
+
+    Args:
+        geometry: Polygon or MultiPolygon in lon/lat.
+
+    Returns:
+        Area in m², holes subtracted.
+    """
+    geod = pyproj.Geod(ellps="WGS84")
+
+    def ring_area(ring: shapely.LinearRing) -> float:
+        dense = shapely.segmentize(shapely.Polygon(ring), 0.005)
+        return abs(geod.geometry_area_perimeter(dense)[0])
+
+    return sum(
+        ring_area(part.exterior) - sum(ring_area(hole) for hole in part.interiors)
+        for part in shapely.get_parts(geometry)
+    )
+
+
+@pytest.mark.parametrize("gridded", [True, False])
+def test_geographic_features_across_tiles_match_their_own_size(gridded: bool) -> None:
+    """Per feature, exposure on a lon/lat raster equals the feature's own size.
+
+    The features do not line up with the cells and cross the 0.5 degree tile
+    borders. Polygons are compared with their area on the ellipsoid and lines
+    with their geodesic length, which also bounds the invariant of issues #82
+    and #83: no feature is exposed for more than its own size.
+    """
+    res, lat0 = 1 / 120, 50.0
+    n = 240
+    hazard = xr.DataArray(
+        np.ones((n, n), dtype="float32"),
+        coords={
+            "y": lat0 + n * res - res / 2 - np.arange(n) * res,
+            "x": 10.0 + res / 2 + np.arange(n) * res,
+        },
+        dims=("y", "x"),
+    ).rio.write_crs("EPSG:4326")
+    polygons = [
+        shapely.box(10.403, lat0 + 0.407, 10.611, lat0 + 0.593),
+        shapely.Point(11.0, lat0 + 1.0).buffer(0.3),
+        shapely.MultiPolygon(
+            [
+                shapely.box(10.103, lat0 + 0.101, 10.207, lat0 + 0.203),
+                shapely.box(11.503, lat0 + 1.501, 11.707, lat0 + 1.903),
+            ]
+        ),
+        shapely.box(10.203, lat0 + 1.201, 10.901, lat0 + 1.903).difference(
+            shapely.box(10.401, lat0 + 1.403, 10.703, lat0 + 1.701)
+        ),
+    ]
+    lines = [
+        shapely.LineString([(10.1031, lat0 + 0.3031), (11.9031, lat0 + 0.3231)]),
+        shapely.LineString([(10.3031, lat0 + 0.1031), (10.3231, lat0 + 1.9031)]),
+    ]
+    features = gpd.GeoDataFrame(geometry=polygons + lines, crs="EPSG:4326")
+    out = _overlay_raster_vector(
+        hazard, features, pyproj.CRS(4326), gridded=gridded, disable_progress=True
+    )
+    exposed = out["coverage"].apply(np.sum).to_numpy()
+    geod = pyproj.Geod(ellps="WGS84")
+    own_size = [_geodesic_area(p) for p in polygons] + [
+        geod.geometry_length(line) for line in lines
+    ]
+    # spherical cell areas differ from the ellipsoid by 0.2 % at this latitude
+    np.testing.assert_allclose(exposed / own_size, 1, atol=0.004)
+
+
+@pytest.mark.parametrize("gridded", [True, False])
+def test_projected_lines_across_tiles_have_their_own_length(gridded: bool) -> None:
+    """Lines that cross tile borders are exposed for exactly their length.
+
+    90 m cells do not divide the 50 km tiles, so a cell on a tile border used
+    to be counted in both tiles (issue #83), also for lines.
+    """
+    res, x0, y0, n = 90.0, 3_000_000.0, 2_000_000.0, 1300
+    hazard = xr.DataArray(
+        np.ones((n, n), dtype="float32"),
+        coords={
+            "y": y0 + n * res - res / 2 - np.arange(n) * res,
+            "x": x0 + res / 2 + np.arange(n) * res,
+        },
+        dims=("y", "x"),
+    ).rio.write_crs("EPSG:3035")
+    lines = [
+        # along a tile border, and across both borders
+        shapely.LineString([(x0 + 1_000, y0 + 49_990), (x0 + 110_000, y0 + 50_020)]),
+        shapely.LineString([(x0 + 49_990, y0 + 1_000), (x0 + 50_030, y0 + 110_000)]),
+        shapely.LineString([(x0 + 20_000, y0 + 30_000), (x0 + 90_000, y0 + 80_000)]),
+    ]
+    features = gpd.GeoDataFrame(geometry=lines, crs="EPSG:3035")
+    out = _overlay_raster_vector(
+        hazard, features, pyproj.CRS(3035), gridded=gridded, disable_progress=True
+    )
+    for coverage, line in zip(out["coverage"], lines):
+        assert np.sum(coverage) == pytest.approx(line.length, rel=1e-4)
+
+
+def test_points_outside_raster_get_no_value() -> None:
+    """Points outside the raster are not exposed, also not to the nearest cell."""
+    hazard = xr.DataArray(
+        np.arange(1, 17, dtype="float32").reshape(4, 4),
+        coords={"y": [350.0, 250.0, 150.0, 50.0], "x": [50.0, 150.0, 250.0, 350.0]},
+        dims=("y", "x"),
+    ).rio.write_crs("EPSG:3035")
+    points = [
+        shapely.Point(-10, 200),
+        shapely.Point(9000, 9000),
+        shapely.Point(120, 330),
+    ]
+    features = gpd.GeoDataFrame(geometry=points, crs="EPSG:3035")
+    out = _overlay_raster_vector(
+        hazard, features, pyproj.CRS(3035), disable_progress=True
+    )
+    assert [list(v) for v in out["values"]] == [[], [], [2.0]]
+    assert [list(c) for c in out["coverage"]] == [[], [], [1]]
+
+
+class _CountingArray(xr.backends.BackendArray):
+    """Lazy raster of ones that records how many cells each read returns."""
+
+    cells_read: list[int] = []
+
+    def __init__(self, shape: tuple[int, int]) -> None:
+        self.shape = shape
+        self.dtype = np.dtype("float32")
+
+    def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
+        return xr.core.indexing.explicit_indexing_adapter(
+            key, self.shape, xr.core.indexing.IndexingSupport.BASIC, self._read
+        )
+
+    def _read(self, key: tuple) -> np.ndarray:
+        shape = [
+            len(range(*k.indices(size)))
+            for k, size in zip(key, self.shape)
+            if isinstance(k, slice)
+        ]
+        _CountingArray.cells_read.append(int(np.prod(shape)))
+        return np.ones(shape, self.dtype)
+
+
+@pytest.mark.parametrize("gridded", [True, False])
+@pytest.mark.parametrize("crs,res,x0,y0", [(3035, 30.0, 3e6, 2e6), (4326, 5e-4, 5, 50)])
+def test_overlay_reads_raster_in_windows(
+    gridded: bool, crs: int, res: float, x0: float, y0: float
+) -> None:
+    """The hazard raster is read window by window, never as a whole.
+
+    The raster is lazy and would take 1.6 GB in memory. A polygon, a line and
+    a point in one corner may only cause reads of the cells around them.
+    """
+    n = 20_000
+    data = xr.core.indexing.LazilyIndexedArray(_CountingArray((n, n)))
+    hazard = xr.DataArray(
+        xr.Variable(("y", "x"), data),
+        coords={
+            "y": y0 + n * res - res / 2 - np.arange(n) * res,
+            "x": x0 + res / 2 + np.arange(n) * res,
+        },
+    ).rio.write_crs(crs)
+    features = gpd.GeoDataFrame(
+        geometry=[
+            shapely.box(
+                x0 + 1600.3 * res,
+                y0 + 1600.2 * res,
+                x0 + 1720.7 * res,
+                y0 + 1700.9 * res,
+            ),
+            shapely.LineString(
+                [
+                    (x0 + 100.5 * res, y0 + 200.5 * res),
+                    (x0 + 1900.2 * res, y0 + 260.1 * res),
+                ]
+            ),
+            shapely.Point(x0 + 500.5 * res, y0 + 500.5 * res),
+        ],
+        crs=crs,
+    )
+    _CountingArray.cells_read.clear()
+    out = VectorExposure(
+        hazard,
+        features,
+        disable_progress=True,
+        gridded=gridded,
+        extract_strategy="feature-sequential",
+    )[0]
+
+    assert all(len(values) > 0 for values in out["values"])
+    assert len(_CountingArray.cells_read) > 0
+    # the largest read is one 2048 x 2048 block of the point sampling
+    assert max(_CountingArray.cells_read) <= 2048 * 2048
+    assert sum(_CountingArray.cells_read) < 0.02 * n * n
