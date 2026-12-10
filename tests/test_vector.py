@@ -1011,3 +1011,76 @@ def test_overlay_reads_raster_in_windows(
     # the largest read is one 2048 x 2048 block of the point sampling
     assert max(_CountingArray.cells_read) <= 2048 * 2048
     assert sum(_CountingArray.cells_read) < 0.02 * n * n
+
+
+def _one_row_raster() -> xr.DataArray:
+    """A raster of one row of five 100 m cells, without a stored transform.
+
+    Returns:
+        The raster.
+    """
+    return xr.DataArray(
+        np.ones((1, 5), dtype="float32"),
+        coords={"y": [50.0], "x": 50.0 + np.arange(5) * 100},
+        dims=("y", "x"),
+    ).rio.write_crs("EPSG:3035")
+
+
+@pytest.mark.parametrize("gridded", [True, False])
+def test_one_row_raster_without_transform_raises(gridded: bool) -> None:
+    """One row gives no resolution, so an in-memory raster cannot be placed."""
+    features = gpd.GeoDataFrame(
+        geometry=[shapely.box(10, 10, 250, 100)], crs="EPSG:3035"
+    )
+    with pytest.raises(rioxarray.exceptions.OneDimensionalRaster):
+        _overlay_raster_vector(
+            _one_row_raster(),
+            features,
+            pyproj.CRS(3035),
+            gridded=gridded,
+            disable_progress=True,
+        )
+
+
+@pytest.mark.parametrize("gridded", [True, False])
+def test_one_row_raster_from_file(tmp_path: Path, gridded: bool) -> None:
+    """A one-row raster read from file uses the transform stored in the file."""
+    _one_row_raster().rio.write_transform(
+        rasterio.Affine(100, 0, 0, 0, -100, 100)
+    ).rio.to_raster(tmp_path / "hazard.tif")
+    hazard = xr.open_dataset(tmp_path / "hazard.tif", engine="rasterio")[
+        "band_data"
+    ].sel(band=1)
+    polygon = shapely.box(10, 10, 250, 100)
+    features = gpd.GeoDataFrame(geometry=[polygon], crs="EPSG:3035")
+    out = _overlay_raster_vector(
+        hazard, features, pyproj.CRS(3035), gridded=gridded, disable_progress=True
+    )
+    assert np.sum(out["coverage"].iloc[0]) * 100 * 100 == pytest.approx(polygon.area)
+
+
+@pytest.mark.parametrize("gridded", [True, False])
+def test_custom_spatial_dimension_names(gridded: bool) -> None:
+    """Spatial dimensions with other names, set with rio.set_spatial_dims."""
+    n = 50
+    hazard = (
+        xr.DataArray(
+            np.ones((n, n), dtype="float32"),
+            coords={
+                "northing": 4950 - np.arange(n) * 100.0,
+                "easting": 50 + np.arange(n) * 100.0,
+            },
+            dims=("northing", "easting"),
+        )
+        .rio.set_spatial_dims(x_dim="easting", y_dim="northing")
+        .rio.write_crs("EPSG:3035")
+    )
+    features = gpd.GeoDataFrame(
+        geometry=[shapely.box(1000, 1000, 1300, 1200), shapely.Point(2050, 2050)],
+        crs="EPSG:3035",
+    )
+    out = _overlay_raster_vector(
+        hazard, features, pyproj.CRS(3035), gridded=gridded, disable_progress=True
+    )
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6)
+    assert list(out["values"].iloc[1]) == [1.0]

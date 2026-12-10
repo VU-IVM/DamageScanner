@@ -147,7 +147,10 @@ def _iter_raster_tiles(
     x_dim, y_dim = hazard.rio.x_dim, hazard.rio.y_dim
     for xs in index_slices(x_dim, res_x):
         for ys in index_slices(y_dim, res_y):
-            yield hazard.isel({x_dim: xs, y_dim: ys})
+            # isel drops spatial dimension names set with rio.set_spatial_dims
+            yield hazard.isel({x_dim: xs, y_dim: ys}).rio.set_spatial_dims(
+                x_dim=x_dim, y_dim=y_dim
+            )
 
 
 def _remove_duplicates(df: pd.DataFrame) -> pd.DataFrame:
@@ -339,7 +342,12 @@ def _overlay_raster_vector(
     # rioxarray keeps the transform of the file it was read from, which no longer
     # fits the coordinates after operations such as sortby
     if isinstance(hazard, (xr.Dataset, xr.DataArray)):
-        hazard = hazard.rio.write_transform(hazard.rio.transform(recalc=True))
+        if min(hazard.sizes[hazard.rio.x_dim], hazard.sizes[hazard.rio.y_dim]) > 1:
+            hazard = hazard.rio.write_transform(hazard.rio.transform(recalc=True))
+        else:
+            # one coordinate gives no resolution: this raises unless the raster
+            # has a stored transform
+            hazard.rio.resolution()
 
     area_and_line_objects = features.geom_type.isin(
         ["Polygon", "MultiPolygon", "LineString", "MultiLineString"]
