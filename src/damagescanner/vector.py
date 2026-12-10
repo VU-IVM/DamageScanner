@@ -232,7 +232,7 @@ def _sample_points(
     x_dim, y_dim = hazard.rio.x_dim, hazard.rio.y_dim
     hazard = hazard.squeeze([d for d in hazard.dims if d not in (x_dim, y_dim)])
 
-    cols, rows = ~hazard.rio.transform(recalc=True) * (points.x.values, points.y.values)
+    cols, rows = ~hazard.rio.transform() * (points.x.values, points.y.values)
     cols, rows = np.floor(cols).astype(int), np.floor(rows).astype(int)
     values = np.full(len(points), np.nan)
     inside = np.flatnonzero(
@@ -335,6 +335,11 @@ def _overlay_raster_vector(
         )
         hazard = hazard.rio.write_crs("EPSG:4326")
         hazard_crs = pyproj.CRS.from_epsg(4326)
+
+    # rioxarray keeps the transform of the file it was read from, which no longer
+    # fits the coordinates after operations such as sortby
+    if isinstance(hazard, (xr.Dataset, xr.DataArray)):
+        hazard = hazard.rio.write_transform(hazard.rio.transform(recalc=True))
 
     area_and_line_objects = features.geom_type.isin(
         ["Polygon", "MultiPolygon", "LineString", "MultiLineString"]

@@ -783,3 +783,31 @@ def test_sample_points_outside_raster_is_nan() -> None:
     ).rio.write_crs("EPSG:3035")
     points = gpd.GeoSeries(shapely.points([-1, 5, 2], [2, 2, 2]), crs="EPSG:3035")
     np.testing.assert_array_equal(_sample_points(hazard, points), [np.nan, np.nan, 1.0])
+
+
+@pytest.mark.parametrize("gridded", [True, False])
+def test_overlay_after_sortby_on_file_raster(tmp_path: Path, gridded: bool) -> None:
+    """A raster read from file still works after its y axis is sorted.
+
+    The file's transform is cached by rioxarray and no longer fits the
+    coordinates after sortby, so the overlay must use the coordinates.
+    """
+    res, n = 30.0, 200
+    x = 1000 + res / 2 + np.arange(n) * res
+    y = 9000 - res / 2 - np.arange(n) * res
+    xr.DataArray(
+        np.ones((n, n), dtype="float32"), coords={"y": y, "x": x}, dims=("y", "x")
+    ).rio.write_crs("EPSG:3035").rio.to_raster(tmp_path / "hazard.tif")
+    hazard = xr.open_dataset(tmp_path / "hazard.tif", engine="rasterio")[
+        "band_data"
+    ].sel(band=1)
+    hazard = hazard.sortby("y")
+
+    polygon = shapely.box(2000, 5000, 2500, 5600)
+    point = shapely.Point(3000, 6000)
+    features = gpd.GeoDataFrame(geometry=[polygon, point], crs="EPSG:3035")
+    out = _overlay_raster_vector(
+        hazard, features, pyproj.CRS(3035), gridded=gridded, disable_progress=True
+    )
+    assert np.sum(out["coverage"].iloc[0]) * res * res == pytest.approx(polygon.area)
+    assert list(out["values"].iloc[1]) == [1.0]
