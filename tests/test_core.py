@@ -434,10 +434,10 @@ class TestNetCDFExposure:
     def test_netcdf_building_exposure_matches_footprint(
         self, netcdf_inputs: dict
     ) -> None:
-        """Exposed polygon area on a geographic raster equals the true footprint.
+        """Exposed polygon area on a geographic raster equals the footprint area.
 
-        Regression test for issues #82 and #83: the old cell area overstated
-        building exposure in Kampen (52.5 N) by about 64 percent.
+        The old cell area overstated building exposure in Kampen (52.5 N) by
+        about 64 %.
         """
         from pyproj import Geod
 
@@ -466,7 +466,7 @@ class TestNetCDFExposure:
 
 
 class TestRiskMultiCurves:
-    """Risk keeps NaN where a curve set does not apply (#58)."""
+    """Risk keeps NaN where a curve set does not apply."""
 
     def test_risk_with_partial_curve_sets(self) -> None:
         """Risk per curve set matches hand calculation; NaN where not applicable."""
@@ -495,7 +495,7 @@ class TestRiskMultiCurves:
 
 
 class TestRiskWithoutOsmId:
-    """risk() works for exposure data without an osm_id column (#65)."""
+    """risk() works for exposure data without an osm_id column."""
 
     @staticmethod
     def _case() -> tuple:

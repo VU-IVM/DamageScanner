@@ -115,41 +115,19 @@ def _get_cell_area_m2(
             gpd.GeoSeries([asset_point], crs=features.crs).to_crs(hazard_crs).iloc[0]
         )
 
-    # geodesic area of one cell centred on the asset; east-west extent shrinks
-    # with cos(latitude), so squaring a single edge length overstates it (#82)
+    # geodesic area of one cell centred on the asset
     cell = asset_point.centroid.buffer(hazard_resolution / 2, cap_style="square")
     return abs(geod.geometry_area_perimeter(cell)[0])
-
-
-def _tile_slices(n: int, k: int) -> list[slice]:
-    """Split ``n`` cells into consecutive index slices of about ``k`` cells.
-
-    A trailing sliver narrower than two cells is merged into the previous
-    slice, because rioxarray cannot derive a resolution from one coordinate.
-
-    Args:
-        n: Number of cells along the axis.
-        k: Target number of cells per slice.
-
-    Returns:
-        Consecutive slices that together cover range(n) exactly once.
-    """
-    k = max(int(k), 2)
-    starts = list(range(0, n, k))
-    if len(starts) > 1 and n - starts[-1] < 2:
-        starts.pop()
-    ends = starts[1:] + [n]
-    return [slice(a, b) for a, b in zip(starts, ends)]
 
 
 def _iter_raster_tiles(
     hazard: xr.Dataset | xr.DataArray, tile_size: float
 ) -> Iterator[xr.Dataset | xr.DataArray]:
-    """Yield tiles that partition the raster cells exactly.
+    """Yield tiles of about ``tile_size`` that together hold every cell once.
 
-    Tiling by array index (rather than by coordinates with ``rio.clip_box``)
-    guarantees every cell belongs to exactly one tile, so results from
-    neighbouring tiles can be concatenated without double counting.
+    Tiles are cut by array index, so neighbouring tiles share no cells. Tiles
+    are at least two cells wide, because rioxarray needs two coordinates to
+    derive the resolution.
 
     Args:
         hazard: Hazard raster.
@@ -158,93 +136,25 @@ def _iter_raster_tiles(
     Yields:
         Subsets of the hazard raster, one per tile.
     """
-    res_x, res_y = (abs(r) for r in hazard.rio.resolution())
+
+    def index_slices(dim: str, resolution: float) -> list[slice]:
+        n_cells = hazard.sizes[dim]
+        cells_per_tile = max(2, round(tile_size / abs(resolution)))
+        chunks = np.array_split(np.arange(n_cells), max(1, n_cells // cells_per_tile))
+        return [slice(chunk[0], chunk[-1] + 1) for chunk in chunks]
+
+    res_x, res_y = hazard.rio.resolution()
     x_dim, y_dim = hazard.rio.x_dim, hazard.rio.y_dim
-    for xs in _tile_slices(hazard.sizes[x_dim], round(tile_size / res_x)):
-        for ys in _tile_slices(hazard.sizes[y_dim], round(tile_size / res_y)):
+    for xs in index_slices(x_dim, res_x):
+        for ys in index_slices(y_dim, res_y):
             yield hazard.isel({x_dim: xs, y_dim: ys})
-
-
-def _geographic_cell_area_m2(
-    center_y: np.ndarray, res_x: float, res_y: float
-) -> np.ndarray:
-    """Geodesic area (m²) of geographic raster cells, given their centre latitudes.
-
-    Args:
-        center_y: Latitude of each cell centre, in degrees.
-        res_x: Cell width in degrees.
-        res_y: Cell height in degrees.
-
-    Returns:
-        Area of each cell in m², in the order of ``center_y``.
-    """
-    geod = Geod(ellps="WGS84")
-    center_y = np.asarray(center_y, dtype=float)
-    unique_lat, inverse = np.unique(np.round(center_y, 9), return_inverse=True)
-    areas = np.empty(len(unique_lat))
-    for i, lat in enumerate(unique_lat):
-        lats = [lat - res_y / 2, lat - res_y / 2, lat + res_y / 2, lat + res_y / 2]
-        lons = [-res_x / 2, res_x / 2, res_x / 2, -res_x / 2]
-        areas[i] = abs(geod.polygon_area_perimeter(lons, lats)[0])
-    return areas[inverse]
-
-
-def _create_grid(bbox: shapely.Geometry, height: float) -> np.ndarray:
-    """
-    Create a regular vector grid over a bounding box.
-
-    Args:
-        bbox: The bounding box to cover.
-        height: Cell height (assumed square cells).
-
-    Returns:
-        List of shapely Polygon grid cells.
-    """
-    # set xmin,ymin,xmax,and ymax of the grid
-    xmin, ymin = shapely.total_bounds(bbox)[0], shapely.total_bounds(bbox)[1]
-    xmax, ymax = shapely.total_bounds(bbox)[2], shapely.total_bounds(bbox)[3]
-
-    # estimate total rows and columns
-    rows = int(np.ceil((ymax - ymin) / height))
-    cols = int(np.ceil((xmax - xmin) / height))
-
-    # set corner points
-    x_left_origin = xmin
-    x_right_origin = xmin + height
-    y_top_origin = ymax
-    y_bottom_origin = ymax - height
-
-    # create actual grid
-    res_geoms = []
-    for countcols in range(cols):
-        y_top = y_top_origin
-        y_bottom = y_bottom_origin
-        for countrows in range(rows):
-            res_geoms.append(
-                (
-                    (
-                        (x_left_origin, y_top),
-                        (x_right_origin, y_top),
-                        (x_right_origin, y_bottom),
-                        (x_left_origin, y_bottom),
-                    )
-                )
-            )
-            y_top = y_top - height
-            y_bottom = y_bottom - height
-        x_left_origin = x_left_origin + height
-        x_right_origin = x_right_origin + height
-
-    # return grid as shapely polygons
-    return shapely.polygons(res_geoms)
 
 
 def _remove_duplicates(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Merge the per tile results of features that span several tiles.
+    Merge the results of features that span several tiles.
 
-    Tiles partition the raster cells exactly (see ``_iter_raster_tiles``), so
-    the cell lists of different tiles never overlap and can be concatenated.
+    Tiles do not share cells, so the cell lists of one feature can be concatenated.
 
     Args:
         df: DataFrame of list columns, possibly with repeated index entries.
@@ -252,20 +162,13 @@ def _remove_duplicates(df: pd.DataFrame) -> pd.DataFrame:
     Returns:
         DataFrame with one row per feature.
     """
-    if not df.index.has_duplicates:
-        return df
-    # only features that span several tiles need merging
-    dup = df.index.duplicated(keep=False)
+    duplicated = df.index.duplicated(keep=False)
     merged = (
-        df[dup]
+        df[duplicated]
         .groupby(level=0)
-        .agg(
-            lambda col: list(
-                itertools.chain.from_iterable(_ensure_list(v) for v in col)
-            )
-        )
+        .agg(lambda cells: list(itertools.chain.from_iterable(cells)))
     )
-    return pd.concat([df[~dup], merged]).sort_index()
+    return pd.concat([df[~duplicated], merged]).sort_index()
 
 
 def _reproject(
@@ -306,6 +209,41 @@ def _reproject(
     else:
         features = features.to_crs(hazard_crs)
         return hazard, features, approximate_crs
+
+
+def _extract(
+    hazard: xr.Dataset | xr.DataArray,
+    features: gpd.GeoDataFrame,
+    geographic: bool,
+    strategy: str,
+) -> pd.DataFrame:
+    """
+    Extract the cells covered by each feature with exactextract.
+
+    On geographic rasters the coverage of polygons is the covered area in m²
+    (spherical cell area). For lines, coverage is the length in each cell.
+
+    Args:
+        hazard: Hazard raster.
+        features: Polygon and line features.
+        geographic: Whether the hazard CRS is geographic.
+        strategy: exactextract strategy.
+
+    Returns:
+        DataFrame with `coverage` and `values` lists, indexed like `features`.
+    """
+    ops = ["coverage", "values"]
+    if geographic:
+        ops.append("area_m2=coverage(coverage_weight=area_spherical_m2)")
+    result = exact_extract(
+        hazard, features[["geometry"]], ops, output="pandas", strategy=strategy
+    )
+    result.index = features.index
+    if geographic:
+        is_polygon = features.geom_type.isin(["Polygon", "MultiPolygon"])
+        result.loc[is_polygon, "coverage"] = result.loc[is_polygon, "area_m2"]
+        result = result.drop(columns="area_m2")
+    return result
 
 
 def _overlay_raster_vector(
@@ -411,28 +349,16 @@ def _overlay_raster_vector(
             coverage_as_lists, index=point_idx
         ).values
 
-    output_type: str = "pandas"
-    include_geom: bool = False
-
-    # ask exactextract for each cell's latitude on geographic rasters
     geographic = not _crs_is_meters(hazard_crs)
-    extract_ops = ["coverage", "values"] + (["center_y"] if geographic else [])
 
     if not gridded:
         if area_and_line_objects.sum() > 0:
-            values_and_coverage_per_area_and_line_object = exact_extract(
+            values_and_coverage_per_area_and_line_object = _extract(
                 hazard,
-                features[area_and_line_objects][["geometry"]],  # only pass the geometry
-                extract_ops,
-                include_geom=include_geom,
-                output=output_type,
-                strategy=extract_strategy,
+                features[area_and_line_objects],
+                geographic,
+                extract_strategy,
             )
-
-            # Set the index to match the features (like gridded case does)
-            values_and_coverage_per_area_and_line_object.index = features[
-                area_and_line_objects
-            ].index
 
             # Initialize columns as object dtype if they don't exist
             if "values" not in features.columns:
@@ -450,14 +376,6 @@ def _overlay_raster_vector(
             features.loc[area_and_line_objects, "values"] = (
                 values_and_coverage_per_area_and_line_object["values"]
             )
-            # CHANGED (#82): carry cell latitudes onto the features
-            if geographic:
-                features["center_y"] = pd.Series(
-                    [None] * len(features), index=features.index, dtype=object
-                )
-                features.loc[area_and_line_objects, "center_y"] = (
-                    values_and_coverage_per_area_and_line_object["center_y"]
-                )
 
     elif gridded:
         if area_and_line_objects.sum() > 0:
@@ -466,13 +384,10 @@ def _overlay_raster_vector(
             else:
                 grid_cell_size = 0.5  # in degrees
 
-            # CHANGED (#83): tiles by array index replace _create_grid + rio.clip_box
             collect_overlay = []
             tiles = list(_iter_raster_tiles(hazard, grid_cell_size))
-
             for subset_hazard in tqdm(
                 tiles,
-                total=len(tiles),
                 desc="Overlay raster with vector",
                 disable=disable_progress,
             ):
@@ -488,18 +403,11 @@ def _overlay_raster_vector(
                 if len(subset_features) == 0:
                     continue
 
-                values_and_coverage_per_area_and_line_object = exact_extract(
-                    subset_hazard,
-                    subset_features[["geometry"]],
-                    extract_ops,
-                    include_geom=include_geom,
-                    output=output_type,
-                    strategy=extract_strategy,
+                collect_overlay.append(
+                    _extract(
+                        subset_hazard, subset_features, geographic, extract_strategy
+                    )
                 )
-                values_and_coverage_per_area_and_line_object.index = (
-                    subset_features.index
-                )
-                collect_overlay.append(values_and_coverage_per_area_and_line_object)
 
             if len(collect_overlay) == 0:
                 df: pd.DataFrame = pd.DataFrame(
@@ -517,15 +425,6 @@ def _overlay_raster_vector(
             ]
 
             features.loc[df_no_duplicates.index, "values"] = df_no_duplicates["values"]
-            # CHANGED (#82): carry cell latitudes onto the features
-            if geographic:
-                features["center_y"] = pd.Series(
-                    [None] * len(features), index=features.index, dtype=object
-                )
-                if "center_y" in df_no_duplicates:
-                    features.loc[df_no_duplicates.index, "center_y"] = df_no_duplicates[
-                        "center_y"
-                    ]
 
     # Sometimes, with large datasets, a feature may have been excluded from the bbox
     # this has resulted in a null value for the coverage and values. We remove these features.
@@ -540,28 +439,8 @@ def _overlay_raster_vector(
         features["values"] = features["values"].apply(_ensure_list)
         features["coverage"] = features["coverage"].apply(_ensure_list)
 
-    # convert polygon coverage (fraction of a cell) to m² using the geodesic
-    # area of each individual cell, which shrinks with cos(latitude)
-    if geographic and "center_y" in features:
-        res_x, res_y = (abs(r) for r in hazard.rio.resolution())
-        is_polygon = features.geom_type.isin(["Polygon", "MultiPolygon"]).to_numpy()
-        poly_idx = features.index[is_polygon]
-        cov = [_ensure_list(c) for c in features.loc[poly_idx, "coverage"]]
-        lat = [_ensure_list(y) for y in features.loc[poly_idx, "center_y"]]
-        lengths = np.fromiter((len(c) for c in cov), dtype=int, count=len(cov))
-        if lengths.sum() > 0:
-            # flatten all cells, compute each distinct row area once, split back
-            flat_cov = np.fromiter(itertools.chain.from_iterable(cov), dtype=float)
-            flat_lat = np.fromiter(itertools.chain.from_iterable(lat), dtype=float)
-            flat_m2 = flat_cov * _geographic_cell_area_m2(flat_lat, res_x, res_y)
-            parts = np.split(flat_m2, np.cumsum(lengths)[:-1])
-            features.loc[poly_idx, "coverage"] = pd.Series(
-                [p.tolist() for p in parts], index=poly_idx, dtype=object
-            )
-        features = features.drop(columns="center_y")
-
-    # convert coverage to meters, only do this if the crs is not in meters
-    if not _crs_is_meters(hazard_crs):
+    # convert line coverage to meters, only do this if the crs is not in meters
+    if geographic:
         tqdm.pandas(desc="convert coverage to meters", disable=disable_progress)
 
         features.loc[:, "coverage"] = features.progress_apply(
@@ -771,9 +650,8 @@ def _estimate_damage(
         object_col: Name of the object type column.
         cell_area_m2: Area per grid cell in m² (for polygons).
 
-    Features whose object type has no column in ``curves`` are not assessed
-    with this curve set and get NaN damage, which is distinct from a damage
-    of 0 for an asset that is covered but undamaged (#58).
+    Features whose object type has no curve in ``curves`` get NaN damage,
+    not 0, which is the damage of an asset that is exposed but undamaged.
 
     Returns:
         Exposure data with added `damage` column.
@@ -913,8 +791,7 @@ def VectorExposure(
                     * (hazard.y[0].values - hazard.y[1].values)
                 )
             else:
-                # CHANGED (#82): polygon coverage is converted to m² per cell during the overlay
-                cell_area_m2 = 1
+                cell_area_m2 = 1  # polygon coverage is already in m²
 
         elif hazard_file.suffix in [".shp", ".gpkg"]:
             hazard = gpd.read_file(hazard_file)
@@ -944,10 +821,8 @@ def VectorExposure(
                 (hazard.x[1].values - hazard.x[0].values)
                 * (hazard.y[0].values - hazard.y[1].values)
             )
-        # if not, extract it more cumbersome
         else:
-            # CHANGED (#82): polygon coverage is converted to m² per cell during the overlay
-            cell_area_m2 = 1
+            cell_area_m2 = 1  # polygon coverage is already in m²
 
     elif isinstance(hazard_file, gpd.GeoDataFrame):
         hazard = hazard_file.copy()
@@ -1113,7 +988,7 @@ def VectorScanner(
                 f"Not all object types in the exposure have a vulnerability curve: {missing}"
             )
     else:
-        # a curve set only needs columns for the object types it applies to (#58)
+        # a curve set only needs curves for the object types it applies to
         covered = set().union(*(set(c.columns) for c in multi_curves.values()))
         uncovered = sorted(object_types - covered, key=str)
         if uncovered:

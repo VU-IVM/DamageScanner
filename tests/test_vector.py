@@ -8,13 +8,13 @@ import pandas as pd
 import pyproj
 import pytest
 import rasterio
+import rioxarray  # noqa: F401
 import shapely
 import xarray as xr
 
 from damagescanner.vector import (
     VectorExposure,
     VectorScanner,
-    _create_grid,
     _get_cell_area_m2,
     _overlay_raster_vector,
     _overlay_vector_vector,
@@ -62,35 +62,6 @@ def sample_geodataframe() -> gpd.GeoDataFrame:
         },
         crs="EPSG:4326",
     )
-
-
-class TestCreateGrid:
-    """Tests for _create_grid function."""
-
-    def test_create_grid_returns_polygons(self) -> None:
-        """Test that _create_grid returns shapely polygons."""
-        bbox = shapely.box(0, 0, 10, 10)
-        grid = _create_grid(bbox, height=2)
-
-        assert len(grid) > 0
-        assert all(shapely.get_type_id(g) == 3 for g in grid)  # 3 = Polygon
-
-    def test_create_grid_correct_number_of_cells(self) -> None:
-        """Test that grid has expected number of cells."""
-        bbox = shapely.box(0, 0, 10, 10)
-        grid = _create_grid(bbox, height=2)
-
-        # 10/2 = 5 cells per side, so 5*5 = 25 cells
-        assert len(grid) == 25
-
-    def test_create_grid_covers_bbox(self) -> None:
-        """Test that grid cells cover the bounding box."""
-        bbox = shapely.box(0, 0, 10, 10)
-        grid = _create_grid(bbox, height=2)
-
-        # Union of all grid cells should cover the bbox
-        grid_union = shapely.union_all(grid)
-        assert shapely.covers(grid_union, bbox)
 
 
 class TestRemoveDuplicates:
@@ -649,12 +620,10 @@ class TestExtractStrategy:
 
 
 class TestExposedAreaInvariant:
-    """Exposed polygon area must equal the polygon's own area (issues #82, #83)."""
+    """Exposed polygon area must equal the polygon's own area."""
 
     @staticmethod
     def _raster(x0: float, y0: float, res: float, n: int, crs: str) -> xr.DataArray:
-        import rioxarray  # noqa: F401
-        import xarray as xr
 
         xs = x0 + res / 2 + np.arange(n) * res
         ys = y0 + n * res - res / 2 - np.arange(n) * res
@@ -680,9 +649,10 @@ class TestExposedAreaInvariant:
 
     @pytest.mark.parametrize("lat0", [-60, -40, 0, 40, 60])
     def test_geographic_polygon_area_in_m2(self, lat0: float) -> None:
-        """Polygon coverage on a geographic raster is converted per cell to m².
+        """Polygon coverage on a geographic raster is in m².
 
-        Both hemispheres: the area depends on distance from the equator only.
+        exactextract uses spherical cell areas, which differ from the WGS84
+        ellipsoid by less than 1 %.
         """
         from pyproj import Geod
 
@@ -694,9 +664,7 @@ class TestExposedAreaInvariant:
             hazard, feats, pyproj.CRS(4326), gridded=True, disable_progress=True
         )
         true_area = abs(Geod(ellps="WGS84").geometry_area_perimeter(poly)[0])
-        assert np.sum(out["coverage"].iloc[0]) / true_area == pytest.approx(
-            1, abs=0.002
-        )
+        assert np.sum(out["coverage"].iloc[0]) / true_area == pytest.approx(1, abs=0.01)
 
 
 def _multi_curve_case(hazard_value: float = 2.0) -> tuple:
@@ -711,9 +679,6 @@ def _multi_curve_case(hazard_value: float = 2.0) -> tuple:
         Tuple of hazard raster, features, flood curves, tower only collapse
         curves and maximum damage per object type.
     """
-    import rioxarray  # noqa: F401  # noqa: F401
-    import xarray as xr
-
     res, n, x0, y0 = 100.0, 50, 500_000.0, 5_600_000.0
     xs = x0 + res / 2 + np.arange(n) * res
     ys = (y0 + res / 2 + np.arange(n) * res)[::-1]
@@ -741,7 +706,7 @@ def _multi_curve_case(hazard_value: float = 2.0) -> tuple:
 
 
 class TestMultiCurves:
-    """A curve set only needs curves for the object types it applies to (#58)."""
+    """A curve set only needs curves for the object types it applies to."""
 
     def test_partial_curve_sets(self) -> None:
         """Damage per curve set matches hand calculation; NaN where not applicable."""
