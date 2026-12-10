@@ -211,6 +211,64 @@ def _reproject(
         return hazard, features, approximate_crs
 
 
+def _sample_points(
+    hazard: xr.Dataset | xr.DataArray, points: gpd.GeoSeries, block_size: int = 2048
+) -> np.ndarray:
+    """
+    Get the hazard value of the cell that holds each point.
+
+    The raster is read one block at a time, so it does not have to fit in memory.
+
+    Args:
+        hazard: Hazard raster with one variable.
+        points: Point geometries in the hazard CRS.
+        block_size: Edge length of the blocks that are read, in cells.
+
+    Returns:
+        Hazard value per point, NaN for points outside the raster.
+    """
+    if isinstance(hazard, xr.Dataset):
+        (hazard,) = hazard.data_vars.values()
+    x_dim, y_dim = hazard.rio.x_dim, hazard.rio.y_dim
+    hazard = hazard.squeeze([d for d in hazard.dims if d not in (x_dim, y_dim)])
+
+    cols, rows = ~hazard.rio.transform(recalc=True) * (points.x.values, points.y.values)
+    cols, rows = np.floor(cols).astype(int), np.floor(rows).astype(int)
+    values = np.full(len(points), np.nan)
+    inside = np.flatnonzero(
+        (cols >= 0)
+        & (cols < hazard.sizes[x_dim])
+        & (rows >= 0)
+        & (rows < hazard.sizes[y_dim])
+    )
+
+    block = (rows[inside] // block_size) * (hazard.sizes[x_dim] // block_size + 1) + (
+        cols[inside] // block_size
+    )
+    order = np.argsort(block)
+    for points_in_block in np.split(
+        inside[order], np.flatnonzero(np.diff(block[order])) + 1
+    ):
+        if len(points_in_block) == 0:
+            continue
+        row0 = rows[points_in_block[0]] // block_size * block_size
+        col0 = cols[points_in_block[0]] // block_size * block_size
+        window = (
+            hazard.isel(
+                {
+                    y_dim: slice(row0, row0 + block_size),
+                    x_dim: slice(col0, col0 + block_size),
+                }
+            )
+            .transpose(y_dim, x_dim)
+            .values
+        )
+        values[points_in_block] = window[
+            rows[points_in_block] - row0, cols[points_in_block] - col0
+        ]
+    return values
+
+
 def _extract(
     hazard: xr.Dataset | xr.DataArray,
     features: gpd.GeoDataFrame,
@@ -306,21 +364,8 @@ def _overlay_raster_vector(
                 ]
             )
 
-        # if hazard data is a xarray object:
         else:
-            result = hazard.sel(
-                {
-                    hazard.rio.x_dim: xr.DataArray(features[point_objects].geometry.x),
-                    hazard.rio.y_dim: xr.DataArray(features[point_objects].geometry.y),
-                },
-                method="nearest",
-            )
-
-            # Convert to DataArray only if it's a Dataset
-            if isinstance(result, xr.Dataset):
-                result = result.to_dataarray()
-
-            values = result.values.flatten()
+            values = _sample_points(hazard, features[point_objects].geometry)
 
         # Convert values to lists directly (to match polygon/line format)
         values_as_lists = [[v] if v > 0 else [] for v in values]

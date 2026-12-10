@@ -19,6 +19,7 @@ from damagescanner.vector import (
     _overlay_raster_vector,
     _overlay_vector_vector,
     _remove_duplicates,
+    _sample_points,
 )
 
 from .helpers import data_path
@@ -746,3 +747,39 @@ class TestMultiCurves:
         hazard, features, _, collapse, maxdam = _multi_curve_case()
         with pytest.raises(KeyError, match="plant"):
             VectorScanner(hazard, features, collapse, maxdam, disable_progress=True)
+
+
+@pytest.mark.parametrize("ascending_y", [False, True])
+def test_sample_points_matches_nearest_cell(ascending_y: bool) -> None:
+    """Block-wise point sampling gives the value of the cell that holds each point."""
+    rng = np.random.default_rng(0)
+    res, n = 30.0, 300
+    x = 1000 + res / 2 + np.arange(n) * res
+    y = 9000 - res / 2 - np.arange(n) * res
+    hazard = xr.DataArray(
+        rng.random((n, n)), coords={"y": y, "x": x}, dims=("y", "x")
+    ).rio.write_crs("EPSG:3035")
+    if ascending_y:
+        hazard = hazard.sortby("y")
+    px = rng.uniform(1000, 1000 + n * res, 5000)
+    py = rng.uniform(9000 - n * res, 9000, 5000)
+    points = gpd.GeoSeries(shapely.points(px, py), crs="EPSG:3035")
+
+    expected = hazard.sel(
+        x=xr.DataArray(px), y=xr.DataArray(py), method="nearest"
+    ).values
+    # small blocks, so that many points fall in different blocks
+    np.testing.assert_array_equal(
+        _sample_points(hazard, points, block_size=64), expected
+    )
+
+
+def test_sample_points_outside_raster_is_nan() -> None:
+    """Points outside the raster get no hazard value."""
+    hazard = xr.DataArray(
+        np.ones((4, 4)),
+        coords={"y": [3.5, 2.5, 1.5, 0.5], "x": [0.5, 1.5, 2.5, 3.5]},
+        dims=("y", "x"),
+    ).rio.write_crs("EPSG:3035")
+    points = gpd.GeoSeries(shapely.points([-1, 5, 2], [2, 2, 2]), crs="EPSG:3035")
+    np.testing.assert_array_equal(_sample_points(hazard, points), [np.nan, np.nan, 1.0])
