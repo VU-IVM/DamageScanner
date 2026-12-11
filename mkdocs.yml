@@ -7,8 +7,7 @@ copyright:
   '<span>
     <i> Institute for Environmental Studies, Vrije Universiteit Amsterdam </i>
     <br>
-    Copyright &copy; 
-    <script>document.write(new Date().getFullYear())</script> 
+    Copyright &copy; 2019-<script>document.write(new Date().getFullYear())</script>
     Elco Koks & Jens de Bruijn
   </span>'
 

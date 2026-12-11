@@ -1,6 +1,6 @@
 """DamageScanner - a directe damage assessment toolkit.
 
-Copyright (C) 2023 Elco Koks. All versions released under the MIT license.
+Copyright (C) 2019-2026 Elco Koks & Jens de Bruijn. Released under the GNU General Public License v3.0.
 """
 
 from pathlib import Path
