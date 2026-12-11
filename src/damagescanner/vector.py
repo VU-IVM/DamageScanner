@@ -11,25 +11,56 @@ import pandas as pd
 import pyproj
 import rasterio.io
 import rasterio.vrt
-import rioxarray
+import rioxarray  # noqa: F401  (registers the .rio accessor)
 import shapely
 import xarray as xr
 from exactextract import exact_extract
 from pyproj import Geod
+from rasterio.windows import Window
 from shapely.geometry import LineString, Point
 from tqdm import tqdm
+from xarray.core import indexing
 
 from damagescanner.osm import read_osm_data
 
 
-def _crs_is_meters(crs: pyproj.CRS) -> bool:
-    """Check if a CRS uses meters as its unit.
+def _is_geographic(crs: pyproj.CRS | None) -> bool:
+    """Whether the hazard CRS is geographic (lon/lat).
+
+    Args:
+        crs: CRS of the hazard data, as pyproj or rasterio CRS.
 
     Returns:
-        True if the CRS uses meters, False otherwise.
+        True for a geographic CRS, False for a projected one.
+
+    Raises:
+        ValueError: If the hazard data has no CRS.
     """
-    axis_info = pyproj.CRS.from_user_input(crs).axis_info
-    return bool(axis_info) and axis_info[0].unit_name == "metre"
+    if crs is None:
+        raise ValueError("Hazard data has no CRS. Set one, e.g. with rio.write_crs.")
+    return pyproj.CRS.from_user_input(crs).is_geographic
+
+
+def _metres_per_unit(crs: pyproj.CRS) -> float:
+    """Metres per coordinate unit of a projected CRS.
+
+    Projected CRSs can be in metres, feet, US survey feet or other linear units.
+
+    Args:
+        crs: Projected CRS, as pyproj or rasterio CRS.
+
+    Returns:
+        Metres per unit.
+
+    Raises:
+        ValueError: If the CRS is geographic or has no axis units.
+    """
+    crs = pyproj.CRS.from_user_input(crs)
+    if crs.is_geographic:
+        raise ValueError(f"{crs.name} is geographic; its units are not lengths.")
+    if not crs.axis_info:
+        raise ValueError(f"Hazard CRS {crs.name} has no axis units.")
+    return crs.axis_info[0].unit_conversion_factor
 
 
 def _empty_lists(index: pd.Index) -> pd.Series:
@@ -320,7 +351,7 @@ def _overlay_raster_vector(
             coverage_as_lists, index=point_idx
         ).values
 
-    geographic = not _crs_is_meters(hazard_crs)
+    geographic = _is_geographic(hazard_crs)
 
     if not gridded:
         if area_and_line_objects.sum() > 0:
@@ -340,7 +371,7 @@ def _overlay_raster_vector(
     elif gridded:
         if area_and_line_objects.sum() > 0:
             if tile_size is None:
-                tile_size = 0.5 if geographic else 50_000
+                tile_size = 0.5 if geographic else 50_000 / _metres_per_unit(hazard_crs)
             collect_overlay = []
             tiles = list(_iter_raster_tiles(hazard, tile_size))
             for subset_hazard in tqdm(
@@ -374,13 +405,19 @@ def _overlay_raster_vector(
     if not return_full:
         features = features[features["values"].map(len) > 0]
 
-    # convert line coverage to meters, only do this if the crs is not in meters
+    # line coverage is a length in CRS units; convert it to metres
     if geographic:
         tqdm.pandas(desc="convert coverage to meters", disable=disable_progress)
 
         features.loc[:, "coverage"] = features.progress_apply(
             lambda feature: _convert_to_meters(feature), axis=1
         )
+    elif (metres_per_unit := _metres_per_unit(hazard_crs)) != 1:
+        is_line = features.geom_type.isin(["LineString", "MultiLineString"])
+        features["coverage"] = [
+            [length * metres_per_unit for length in coverage] if line else coverage
+            for coverage, line in zip(features["coverage"], is_line)
+        ]
 
     return features
 
@@ -421,22 +458,14 @@ def _overlay_vector_vector(
     if features.crs != hazard_crs:
         features = features.to_crs(hazard_crs)
 
-    # Reproject both to a metric CRS for accurate area/length calculations
-    if not _crs_is_meters(hazard_crs):
-        # Use a common metric CRS (EPSG:3035 for Europe, or estimate from centroid)
-        centroid = features.geometry.union_all().centroid
-        utm_zone = int((centroid.x + 180) / 6) + 1
-        hemisphere = "north" if centroid.y >= 0 else "south"
-        metric_crs = (
-            f"EPSG:{32600 + utm_zone if hemisphere == 'north' else 32700 + utm_zone}"
-        )
-
-        hazard_metric = hazard.to_crs(metric_crs)
-        features_metric = features.to_crs(metric_crs)
-    else:
+    # areas and lengths in metres: reproject unless the CRS is projected in metres
+    if not _is_geographic(hazard_crs) and _metres_per_unit(hazard_crs) == 1:
         hazard_metric = hazard
         features_metric = features
-        metric_crs = hazard_crs
+    else:
+        metric_crs = features.estimate_utm_crs()
+        hazard_metric = hazard.to_crs(metric_crs)
+        features_metric = features.to_crs(metric_crs)
 
     # Identify geometry types
     area_objects = features_metric.geom_type.isin(["Polygon", "MultiPolygon"])
@@ -611,6 +640,81 @@ def _get_damage_per_object(
     )
 
 
+class _RasterioBandArray(xr.backends.BackendArray):
+    """Lazy view of band 1 of an open rasterio dataset.
+
+    Reads only the window that is indexed, from the dataset as it was opened,
+    with nodata (and masked cells) as NaN and scale and offset applied, like
+    ``xr.open_dataset(engine="rasterio")`` does for a file.
+    """
+
+    def __init__(
+        self, dataset: rasterio.io.DatasetReader | rasterio.vrt.WarpedVRT
+    ) -> None:
+        self.dataset = dataset
+        self.shape = (dataset.height, dataset.width)
+        self.dtype = np.result_type(np.dtype(dataset.dtypes[0]), np.float32)
+        self.scale = dataset.scales[0]
+        self.offset = dataset.offsets[0]
+
+    def __deepcopy__(self, memo: dict) -> "_RasterioBandArray":
+        # a read-only view of the open dataset, which cannot be copied
+        return self
+
+    def __getitem__(self, key: indexing.ExplicitIndexer) -> np.ndarray:
+        return indexing.explicit_indexing_adapter(
+            key, self.shape, indexing.IndexingSupport.BASIC, self._read
+        )
+
+    def _read(self, key: tuple) -> np.ndarray:
+        rows, cols = (range(n)[k] for n, k in zip(self.shape, key))
+        r, c = np.atleast_1d(rows), np.atleast_1d(cols)
+        if r.size and c.size:
+            window = Window(
+                c.min(), r.min(), c.max() - c.min() + 1, r.max() - r.min() + 1
+            )
+            data = self.dataset.read(1, window=window, masked=True)
+            data = data.astype(self.dtype).filled(np.nan) * self.scale + self.offset
+            values = data[np.ix_(r - r.min(), c - c.min())]
+        else:
+            values = np.empty((r.size, c.size), self.dtype)
+        # an integer index drops its dimension
+        return values[
+            tuple(0 if np.ndim(k) == 0 else slice(None) for k in (rows, cols))
+        ]
+
+
+def _lazy_data_array(
+    dataset: rasterio.io.DatasetReader | rasterio.vrt.WarpedVRT,
+) -> xr.DataArray:
+    """Wrap band 1 of an open rasterio dataset in a lazy DataArray.
+
+    The dataset is read as it was opened (open options, overview level,
+    MemoryFile, warping). It must stay open while the hazard is used.
+
+    Args:
+        dataset: Open rasterio dataset or WarpedVRT.
+
+    Returns:
+        DataArray with x and y cell-centre coordinates, CRS and transform.
+
+    Raises:
+        ValueError: If the raster is rotated or sheared.
+    """
+    transform = dataset.transform
+    if transform.b != 0 or transform.d != 0:
+        raise ValueError("Rotated or sheared hazard rasters are not supported.")
+    x = transform.c + transform.a * (np.arange(dataset.width) + 0.5)
+    y = transform.f + transform.e * (np.arange(dataset.height) + 0.5)
+    variable = xr.Variable(
+        ("y", "x"), indexing.LazilyIndexedArray(_RasterioBandArray(dataset))
+    )
+    hazard = xr.DataArray(variable, coords={"y": y, "x": x})
+    if dataset.crs is not None:
+        hazard = hazard.rio.write_crs(dataset.crs)
+    return hazard.rio.write_transform(transform)
+
+
 def _check_one_band(n_bands: int) -> None:
     """Raise if a hazard raster does not have exactly one band.
 
@@ -713,10 +817,10 @@ def VectorExposure(
             )
     elif isinstance(hazard_file, (rasterio.io.DatasetReader, rasterio.vrt.WarpedVRT)):
         _check_one_band(hazard_file.count)
-        # read lazily, with nodata as NaN like a file opened by path
-        hazard = rioxarray.open_rasterio(hazard_file, masked=True).sel(band=1)
+        hazard = _lazy_data_array(hazard_file)
     elif isinstance(hazard_file, (xr.Dataset, xr.DataArray, gpd.GeoDataFrame)):
-        hazard = hazard_file.copy()
+        # not copied: the overlay does not change the hazard
+        hazard = hazard_file
     else:
         raise ValueError(
             f"Hazard should be a raster or GeoDataFrame object, {type(hazard_file)} given"
@@ -727,13 +831,11 @@ def VectorExposure(
         cell_area_m2: float = 1  # vector hazard coverage is already in m² or m
     else:
         hazard_crs = hazard.rio.crs
-        if _crs_is_meters(hazard_crs):
-            cell_area_m2 = abs(
-                (hazard.x[1].values - hazard.x[0].values)
-                * (hazard.y[0].values - hazard.y[1].values)
-            )
-        else:
+        if _is_geographic(hazard_crs):
             cell_area_m2 = 1  # polygon coverage is already in m²
+        else:
+            res_x, res_y = hazard.rio.resolution()
+            cell_area_m2 = abs(res_x * res_y) * _metres_per_unit(hazard_crs) ** 2
 
     # Run exposure overlay
     if isinstance(hazard, (xr.Dataset, xr.DataArray)):

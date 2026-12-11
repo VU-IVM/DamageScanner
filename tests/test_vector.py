@@ -13,10 +13,13 @@ import rioxarray  # noqa: F401
 import shapely
 import xarray as xr
 
+from damagescanner import vector
 from damagescanner.osm import read_osm_data
 from damagescanner.vector import (
     VectorExposure,
     VectorScanner,
+    _is_geographic,
+    _metres_per_unit,
     _overlay_raster_vector,
     _overlay_vector_vector,
     _remove_duplicates,
@@ -1019,15 +1022,18 @@ def test_one_row_raster_from_file(tmp_path: Path, gridded: bool) -> None:
     _one_row_raster().rio.write_transform(
         rasterio.Affine(100, 0, 0, 0, -100, 100)
     ).rio.to_raster(tmp_path / "hazard.tif")
-    hazard = xr.open_dataset(tmp_path / "hazard.tif", engine="rasterio")[
-        "band_data"
-    ].sel(band=1)
     polygon = shapely.box(10, 10, 250, 100)
-    features = gpd.GeoDataFrame(geometry=[polygon], crs="EPSG:3035")
-    out = _overlay_raster_vector(
-        hazard, features, pyproj.CRS(3035), gridded=gridded, disable_progress=True
+    features = gpd.GeoDataFrame(
+        {"object_type": ["house"]}, geometry=[polygon], crs="EPSG:3035"
     )
-    assert np.sum(out["coverage"].iloc[0]) * 100 * 100 == pytest.approx(polygon.area)
+    with rasterio.open(tmp_path / "hazard.tif") as src:
+        for hazard in [tmp_path / "hazard.tif", src]:
+            out, _, _, cell_area_m2 = VectorExposure(
+                hazard, features, gridded=gridded, disable_progress=True
+            )
+            assert cell_area_m2 == pytest.approx(100 * 100)
+            area = np.sum(out["coverage"].iloc[0]) * cell_area_m2
+            assert area == pytest.approx(polygon.area)
 
 
 @pytest.mark.parametrize("band", [False, True])
@@ -1052,12 +1058,14 @@ def test_custom_spatial_dimension_names(gridded: bool, band: bool) -> None:
             x_dim="easting", y_dim="northing"
         )
     features = gpd.GeoDataFrame(
+        {"object_type": ["house", "house"]},
         geometry=[shapely.box(1000, 1000, 1300, 1200), shapely.Point(2050, 2050)],
         crs="EPSG:3035",
     )
-    out = _overlay_raster_vector(
-        hazard, features, pyproj.CRS(3035), gridded=gridded, disable_progress=True
+    out, _, _, cell_area_m2 = VectorExposure(
+        hazard, features, gridded=gridded, disable_progress=True
     )
+    assert cell_area_m2 == pytest.approx(100 * 100)
     assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6)
     assert list(out["values"].iloc[1]) == [1.0]
 
@@ -1079,6 +1087,77 @@ def test_metric_crs_without_epsg_code() -> None:
     )
     # coverage in cells of the projected raster: 300 x 200 m is 6 cells
     assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6)
+
+
+US_FOOT = 1200 / 3937  # metres per US survey foot
+
+
+@pytest.mark.parametrize(
+    "crs,expected",
+    [
+        ("EPSG:3035", 1.0),
+        ("+proj=laea +lat_0=52 +lon_0=10 +units=m", 1.0),
+        ("EPSG:2263", US_FOOT),  # New York Long Island, US survey feet
+        ("+proj=tmerc +units=ft", 0.3048),
+        ("+proj=tmerc +units=km", 1000.0),
+        ("EPSG:7415", 1.0),  # compound: RD New + NAP height
+    ],
+)
+def test_metres_per_unit(crs: str, expected: float) -> None:
+    """Projected CRSs give metres per unit, also in feet and kilometres."""
+    assert not _is_geographic(pyproj.CRS.from_user_input(crs))
+    assert _metres_per_unit(pyproj.CRS.from_user_input(crs)) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("crs", ["EPSG:4326", "OGC:CRS84", "EPSG:9518"])
+def test_geographic_crs_has_no_metres_per_unit(crs: str) -> None:
+    """Geographic CRSs, also 3D, are recognised; asking their unit length raises."""
+    assert _is_geographic(pyproj.CRS.from_user_input(crs))
+    with pytest.raises(ValueError, match="geographic"):
+        _metres_per_unit(pyproj.CRS.from_user_input(crs))
+
+
+def test_is_geographic_without_crs_raises() -> None:
+    """A missing hazard CRS raises."""
+    with pytest.raises(ValueError, match="no CRS"):
+        _is_geographic(None)
+
+
+def test_raster_hazard_in_feet() -> None:
+    """On a raster in US survey feet, areas and lengths come out in m² and m."""
+    hazard = _small_raster("EPSG:2263")  # 100 ft cells
+    line = shapely.LineString([(1010, 1020), (1810, 1620)])  # 1000 ft
+    features = gpd.GeoDataFrame(
+        {"object_type": ["house", "road"]},
+        geometry=[shapely.box(1030, 1040, 1330, 1240), line],  # 300 x 200 ft
+        crs="EPSG:2263",
+    )
+    out, _, _, cell_area_m2 = VectorExposure(hazard, features, disable_progress=True)
+    assert cell_area_m2 == pytest.approx(100 * 100 * US_FOOT**2)
+    area_m2 = np.sum(out["coverage"].iloc[0]) * cell_area_m2
+    assert area_m2 == pytest.approx(300 * 200 * US_FOOT**2)
+    assert np.sum(out["coverage"].iloc[1]) == pytest.approx(1000 * US_FOOT)
+
+
+def test_vector_hazard_in_feet() -> None:
+    """A vector hazard in US survey feet gives areas and lengths in m² and m."""
+    x0, y0 = 985_000, 200_000  # Manhattan, in EPSG:2263 feet
+    hazard = gpd.GeoDataFrame(
+        {"band_data": [1.0]},
+        geometry=[shapely.box(x0, y0, x0 + 5000, y0 + 5000)],
+        crs="EPSG:2263",
+    )
+    line = shapely.LineString([(x0 + 1010, y0 + 1020), (x0 + 1810, y0 + 1620)])
+    features = gpd.GeoDataFrame(
+        geometry=[shapely.box(x0 + 1030, y0 + 1040, x0 + 1330, y0 + 1240), line],
+        crs="EPSG:2263",
+    )
+    out = _overlay_vector_vector(hazard, features, disable_progress=True)
+    # reprojected to UTM, whose scale differs from the state plane by < 0.1 %
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(
+        300 * 200 * US_FOOT**2, rel=2e-3
+    )
+    assert np.sum(out["coverage"].iloc[1]) == pytest.approx(1000 * US_FOOT, rel=1e-3)
 
 
 def test_hazard_without_crs_raises() -> None:
@@ -1250,6 +1329,111 @@ def test_rasterio_dataset_masks_nodata(tmp_path: Path) -> None:
             np.testing.assert_allclose(got, want)
     assert -9999 not in out["values"].iloc[0]
     assert out["values"].iloc[1] == []
+
+
+def test_rasterio_dataset_scale_and_offset(tmp_path: Path) -> None:
+    """Scale and offset of an open rasterio dataset are applied, as for the file path."""
+    hazard = xr.DataArray(
+        np.full((20, 20), 250, dtype="int16"),
+        coords={"y": 1950 - np.arange(20) * 100.0, "x": 50 + np.arange(20) * 100.0},
+        dims=("y", "x"),
+    ).rio.write_crs("EPSG:3035")
+    hazard.attrs.update(scale_factor=0.01, add_offset=0.5)
+    hazard.rio.to_raster(tmp_path / "hazard.tif")
+    features = gpd.GeoDataFrame(
+        {"object_type": ["house", "house"]},
+        geometry=[shapely.box(1000, 1000, 1300, 1200), shapely.Point(550, 550)],
+        crs="EPSG:3035",
+    )
+    expected = VectorExposure(tmp_path / "hazard.tif", features, disable_progress=True)[
+        0
+    ]
+    with rasterio.open(tmp_path / "hazard.tif") as src:
+        assert (src.scales, src.offsets) == ((0.01,), (0.5,))
+        out = VectorExposure(src, features, disable_progress=True)[0]
+    for got, want in [(out, expected)]:
+        assert np.allclose(got["values"].iloc[0], 3.0)
+        assert np.allclose(want["values"].iloc[0], 3.0)
+        assert got["values"].iloc[1] == pytest.approx([3.0])
+
+
+def test_rasterio_dataset_is_read_as_opened(tmp_path: Path) -> None:
+    """The dataset is read as opened: an overview level and a MemoryFile work."""
+    _small_raster().rio.to_raster(tmp_path / "hazard.tif")
+    with rasterio.open(tmp_path / "hazard.tif", "r+") as dst:
+        dst.build_overviews([2])
+    features = gpd.GeoDataFrame(
+        {"object_type": ["house"]},
+        geometry=[shapely.box(1000, 1000, 1400, 1200)],
+        crs="EPSG:3035",
+    )
+    # overview level 0 has 200 m cells
+    with rasterio.open(tmp_path / "hazard.tif", OVERVIEW_LEVEL=0) as src:
+        out, _, _, cell_area_m2 = VectorExposure(src, features, disable_progress=True)
+    assert cell_area_m2 == pytest.approx(200 * 200)
+    assert np.sum(out["coverage"].iloc[0]) * cell_area_m2 == pytest.approx(400 * 200)
+
+    # a raster that only exists in memory
+    with (
+        rasterio.io.MemoryFile((tmp_path / "hazard.tif").read_bytes()) as memfile,
+        memfile.open() as src,
+    ):
+        out, _, _, cell_area_m2 = VectorExposure(src, features, disable_progress=True)
+    assert cell_area_m2 == pytest.approx(100 * 100)
+    assert np.sum(out["coverage"].iloc[0]) * cell_area_m2 == pytest.approx(400 * 200)
+
+
+def test_warped_vrt_reprojects() -> None:
+    """A WarpedVRT to another CRS gives that CRS and the same exposed area."""
+    hazard_path = KAMPEN / "hazard" / "1in100_inundation_map.tif"
+    landuse = gpd.read_file(KAMPEN / "exposure" / "landuse.gpkg")
+    polygons = landuse[landuse.intersects(shapely.box(189000, 507000, 191000, 509000))]
+    features = gpd.GeoDataFrame(geometry=polygons.geometry.values, crs=landuse.crs)
+    features["object_type"] = "house"
+
+    def exposed_area(hazard: Path | rasterio.vrt.WarpedVRT) -> tuple:
+        out, _, crs, cell_area_m2 = VectorExposure(
+            hazard, features, disable_progress=True
+        )
+        return crs, cell_area_m2, out["coverage"].map(np.sum).sum() * cell_area_m2
+
+    _, _, expected = exposed_area(hazard_path)
+    with (
+        rasterio.open(hazard_path) as src,
+        rasterio.vrt.WarpedVRT(src, crs="EPSG:32631") as vrt,
+    ):
+        crs, cell_area_m2, area = exposed_area(vrt)
+    assert crs == rasterio.crs.CRS.from_epsg(32631)
+    assert cell_area_m2 == pytest.approx(25, rel=0.01)  # 5 m cells, resampled
+    assert area == pytest.approx(expected, rel=1e-3)
+
+
+def test_rasterio_dataset_is_read_lazily(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The DataArray around an open dataset reads only the cells that are indexed."""
+    cells_read = []
+    read = vector._RasterioBandArray._read
+
+    def counting_read(self: vector._RasterioBandArray, key: tuple) -> np.ndarray:
+        values = read(self, key)
+        cells_read.append(values.size)
+        return values
+
+    monkeypatch.setattr(vector._RasterioBandArray, "_read", counting_read)
+    with rasterio.open(KAMPEN / "hazard" / "1in100_inundation_map.tif") as src:
+        full = src.read(1).astype("float32")
+        hazard = vector._lazy_data_array(src)
+        assert cells_read == []
+        window = hazard.isel(x=slice(1000, 1010), y=slice(500, 505)).values
+        assert cells_read == [50]
+        np.testing.assert_array_equal(window, full[500:505, 1000:1010])
+        # reversed, stepped and integer indexing
+        np.testing.assert_array_equal(
+            hazard.isel(x=slice(2000, 1000, -7), y=600).values,
+            full[600, 2000:1000:-7],
+        )
+        np.testing.assert_array_equal(
+            hazard.isel(x=1500, y=slice(None, None, 50)).values, full[::50, 1500]
+        )
 
 
 def test_multiband_rasterio_dataset_raises(tmp_path: Path) -> None:
