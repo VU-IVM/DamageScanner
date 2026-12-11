@@ -8,6 +8,7 @@ import pandas as pd
 import pyproj
 import pytest
 import rasterio
+import rasterio.vrt
 import rioxarray  # noqa: F401
 import shapely
 import xarray as xr
@@ -16,7 +17,6 @@ from damagescanner.osm import read_osm_data
 from damagescanner.vector import (
     VectorExposure,
     VectorScanner,
-    _get_cell_area_m2,
     _overlay_raster_vector,
     _overlay_vector_vector,
     _remove_duplicates,
@@ -100,36 +100,6 @@ class TestRemoveDuplicates:
         # Index 0 should have concatenated lists
         assert result.loc[0, "coverage"] == [0.5, 0.3]
         assert result.loc[0, "values"] == [1.0, 2.0]
-
-
-class TestGetCellAreaM2:
-    """Tests for _get_cell_area_m2 function."""
-
-    def test_get_cell_area_returns_positive(
-        self, sample_geodataframe: gpd.GeoDataFrame
-    ) -> None:
-        """Test that cell area is positive."""
-        resolution = 0.001  # degrees
-        area = _get_cell_area_m2(
-            sample_geodataframe, pyproj.CRS.from_epsg(4326), resolution
-        )
-
-        assert area > 0
-
-    def test_get_cell_area_scales_with_resolution(
-        self, sample_geodataframe: gpd.GeoDataFrame
-    ) -> None:
-        """Test that area scales with resolution squared."""
-        area_small = _get_cell_area_m2(
-            sample_geodataframe, pyproj.CRS.from_epsg(4326), 0.001
-        )
-        area_large = _get_cell_area_m2(
-            sample_geodataframe, pyproj.CRS.from_epsg(4326), 0.002
-        )
-
-        # Area should scale approximately with resolution squared
-        ratio = area_large / area_small
-        assert 3.5 < ratio < 4.5  # Should be ~4 (2^2)
 
 
 class TestVectorExposure:
@@ -1223,6 +1193,80 @@ def test_multiband_geotiff_raises(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="2 bands"):
         VectorExposure(tmp_path / "hazard.tif", features, disable_progress=True)
+
+
+@pytest.mark.parametrize("source", ["reader", "warped_vrt"])
+def test_open_rasterio_dataset_as_hazard(source: str) -> None:
+    """An open rasterio dataset gives the same exposure as the file path.
+
+    A WarpedVRT without a target CRS reads the same cells as the file.
+    """
+    hazard_path = KAMPEN / "hazard" / "1in100_inundation_map.tif"
+    landuse = gpd.read_file(KAMPEN / "exposure" / "landuse.gpkg")
+    area = shapely.box(189000, 507000, 191000, 509000)
+    polygons = landuse[landuse.intersects(area)]
+    features = gpd.GeoDataFrame(
+        geometry=pd.concat(
+            [polygons.geometry, polygons.representative_point()], ignore_index=True
+        ),
+        crs=landuse.crs,
+    )
+    features["object_type"] = "house"
+    expected = VectorExposure(hazard_path, features, disable_progress=True)[0]
+    assert expected["values"].map(len).sum() > 100
+
+    with rasterio.open(hazard_path) as src:
+        if source == "reader":
+            out = VectorExposure(src, features, disable_progress=True)[0]
+        else:
+            with rasterio.vrt.WarpedVRT(src) as vrt:
+                out = VectorExposure(vrt, features, disable_progress=True)[0]
+
+    for column in ["values", "coverage"]:
+        for got, want in zip(out[column], expected[column]):
+            np.testing.assert_allclose(got, want, rtol=1e-12)
+
+
+def test_rasterio_dataset_masks_nodata(tmp_path: Path) -> None:
+    """Nodata cells of an open rasterio dataset are masked, as for the file path."""
+    hazard = _small_raster()
+    hazard[:, :25] = -9999  # left half is nodata
+    hazard.rio.write_nodata(-9999, encoded=True, inplace=True)
+    hazard.rio.to_raster(tmp_path / "hazard.tif")
+    features = gpd.GeoDataFrame(
+        {"object_type": ["house", "house"]},
+        # a polygon across the nodata border, and a point in the nodata half
+        geometry=[shapely.box(2000, 1000, 3000, 1200), shapely.Point(1050, 1050)],
+        crs="EPSG:3035",
+    )
+    expected = VectorExposure(tmp_path / "hazard.tif", features, disable_progress=True)[
+        0
+    ]
+    with rasterio.open(tmp_path / "hazard.tif") as src:
+        assert src.nodata == -9999
+        out = VectorExposure(src, features, disable_progress=True)[0]
+    for column in ["values", "coverage"]:
+        for got, want in zip(out[column], expected[column]):
+            np.testing.assert_allclose(got, want)
+    assert -9999 not in out["values"].iloc[0]
+    assert out["values"].iloc[1] == []
+
+
+def test_multiband_rasterio_dataset_raises(tmp_path: Path) -> None:
+    """An open rasterio dataset with several bands raises."""
+    xr.concat([_small_raster(), _small_raster()], dim="band").rio.to_raster(
+        tmp_path / "hazard.tif"
+    )
+    features = gpd.GeoDataFrame(
+        {"object_type": ["house"]},
+        geometry=[shapely.box(1000, 1000, 1300, 1200)],
+        crs="EPSG:3035",
+    )
+    with (
+        rasterio.open(tmp_path / "hazard.tif") as src,
+        pytest.raises(ValueError, match="2 bands"),
+    ):
+        VectorExposure(src, features, disable_progress=True)
 
 
 def test_missing_maximum_damage_raises() -> None:

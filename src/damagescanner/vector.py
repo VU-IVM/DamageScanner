@@ -9,8 +9,9 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pyproj
-import rasterio
-import rasterio.sample
+import rasterio.io
+import rasterio.vrt
+import rioxarray
 import shapely
 import xarray as xr
 from exactextract import exact_extract
@@ -71,33 +72,6 @@ def _convert_to_meters(feature: pd.Series) -> list[float]:
         coverage_meters.append(geod.geometry_length(new_for_length))
 
     return coverage_meters
-
-
-def _get_cell_area_m2(
-    features: gpd.GeoDataFrame, hazard_crs: pyproj.CRS, hazard_resolution: float
-) -> float:
-    """
-    Estimate the area (m²) of a raster grid cell using the feature centroid and resolution.
-
-    Args:
-        features: Feature set used to center the buffer.
-        hazard_crs: Hazard raster CRS.
-        hazard_resolution: Hazard raster resolution (in degrees).
-
-    Returns:
-        Grid cell area in square meters.
-    """
-    geod = Geod(ellps="WGS84")
-
-    asset_point = features.geometry.iloc[0]
-    if features.crs is not None and features.crs != hazard_crs:
-        asset_point = (
-            gpd.GeoSeries([asset_point], crs=features.crs).to_crs(hazard_crs).iloc[0]
-        )
-
-    # geodesic area of one cell centred on the asset
-    cell = asset_point.centroid.buffer(hazard_resolution / 2, cap_style="square")
-    return abs(geod.geometry_area_perimeter(cell)[0])
 
 
 def _iter_raster_tiles(
@@ -246,7 +220,7 @@ def _extract(
 
 
 def _overlay_raster_vector(
-    hazard: xr.Dataset | xr.DataArray | rasterio.DatasetReader,
+    hazard: xr.Dataset | xr.DataArray,
     features: gpd.GeoDataFrame,
     hazard_crs: pyproj.CRS,
     gridded: bool = True,
@@ -262,7 +236,7 @@ def _overlay_raster_vector(
         hazard: Raster hazard layer.
         features: Vector exposure features.
         hazard_crs: CRS of hazard data.
-        gridded: Whether to process in spatial chunks.
+        gridded: Whether to process raster hazards in tiles.
         disable_progress: Disable tqdm progress bar.
         extract_strategy: exactextract strategy - "feature-sequential" or "raster-sequential".
         return_full: Whether to return all features, even those with no hazard intersection.
@@ -332,23 +306,7 @@ def _overlay_raster_vector(
     features["coverage"] = _empty_lists(features.index)
 
     if point_objects.sum() > 0:
-        # if hazard data is a rasterio object:
-        if isinstance(hazard, rasterio.io.DatasetReader):
-            values = np.array(
-                [
-                    value[0]
-                    for value in rasterio.sample.sample_gen(
-                        hazard,
-                        [
-                            (point.x, point.y)
-                            for point in features[point_objects].geometry
-                        ],
-                    )
-                ]
-            )
-
-        else:
-            values = _sample_points(hazard, features[point_objects].geometry)
+        values = _sample_points(hazard, features[point_objects].geometry)
 
         # Convert values to lists directly (to match polygon/line format)
         values_as_lists = [[v] if v > 0 else [] for v in values]
@@ -431,7 +389,6 @@ def _overlay_vector_vector(
     hazard: gpd.GeoDataFrame,
     features: gpd.GeoDataFrame,
     hazard_value_col: str = "band_data",
-    gridded: bool = False,
     disable_progress: bool = False,
     return_full: bool = True,
 ) -> gpd.GeoDataFrame:
@@ -442,7 +399,6 @@ def _overlay_vector_vector(
         hazard: Hazard vector features with geometry and value column.
         features: Exposure vector features.
         hazard_value_col: Column name in hazard containing intensity values.
-        gridded: Chunk processing toggle (not yet implemented).
         disable_progress: Disable tqdm progress bar.
         return_full: Whether to return all features, even those with no hazard intersection.
 
@@ -655,11 +611,28 @@ def _get_damage_per_object(
     )
 
 
+def _check_one_band(n_bands: int) -> None:
+    """Raise if a hazard raster does not have exactly one band.
+
+    Args:
+        n_bands: Number of bands of the hazard raster.
+
+    Raises:
+        ValueError: If the raster has more than one band.
+    """
+    if n_bands != 1:
+        raise ValueError(
+            f"Hazard file has {n_bands} bands; DamageScanner needs one. "
+            "Open the file yourself, select a band and pass the DataArray."
+        )
+
+
 def VectorExposure(
     hazard_file: Path
     | xr.Dataset
     | xr.DataArray
-    | rasterio.DatasetReader
+    | rasterio.io.DatasetReader
+    | rasterio.vrt.WarpedVRT
     | gpd.GeoDataFrame,
     feature_file: Path | gpd.GeoDataFrame | pd.DataFrame | str,
     asset_type: str | None = "roads",
@@ -674,13 +647,14 @@ def VectorExposure(
     Load and overlay vector or raster hazard with vector exposure data.
 
     Args:
-        hazard_file: Hazard input.
+        hazard_file: Hazard input: a raster or vector file, an xarray object, an
+            open rasterio dataset (also a WarpedVRT), or a GeoDataFrame.
         feature_file: Exposure input.
         asset_type: Infrastructure category (only for OSM).
         object_col: Name of the object type column.
         hazard_value_col: Column name in vector hazard containing intensity values.
         disable_progress: Whether to suppress progress bars.
-        gridded: Whether to process in spatial chunks.
+        gridded: Whether to process raster hazards in tiles.
         extract_strategy: exactextract strategy - "feature-sequential" or "raster-sequential".
         return_full: Whether to return all features, even those with no hazard intersection.
 
@@ -727,65 +701,42 @@ def VectorExposure(
         if hazard_file.suffix in [".tif", ".tiff", ".nc"]:
             hazard = xr.open_dataset(hazard_file, engine="rasterio")
             if hazard_file.suffix in (".tif", ".tiff"):
-                if hazard.band.size != 1:
-                    raise ValueError(
-                        f"Hazard file has {hazard.band.size} bands; DamageScanner needs one. "
-                        "Open the file yourself, select a band and pass the DataArray."
-                    )
+                _check_one_band(hazard.band.size)
                 hazard = hazard["band_data"].sel(band=1)
-            hazard_crs = hazard.rio.crs
-
-            # check if crs is already in meters
-            if _crs_is_meters(hazard_crs):
-                cell_area_m2: int | float = abs(
-                    (hazard.x[1].values - hazard.x[0].values)
-                    * (hazard.y[0].values - hazard.y[1].values)
-                )
-            else:
-                cell_area_m2 = 1  # polygon coverage is already in m²
-
         elif hazard_file.suffix in [".shp", ".gpkg"]:
             hazard = gpd.read_file(hazard_file)
-            hazard_crs = hazard.crs
-            cell_area_m2 = 1  # For vector hazards, coverage is already in meters
         elif hazard_file.suffix == ".parquet":
             hazard = gpd.read_parquet(hazard_file)
-            hazard_crs = hazard.crs
-            cell_area_m2 = 1  # For vector hazards, coverage is already in meters
         else:
             raise ValueError(
                 "hazard data should either be a geotiff, netcdf, shapefile, geopackage or parquet file"
             )
-    elif isinstance(hazard_file, rasterio.io.DatasetReader):
+    elif isinstance(hazard_file, (rasterio.io.DatasetReader, rasterio.vrt.WarpedVRT)):
+        _check_one_band(hazard_file.count)
+        # read lazily, with nodata as NaN like a file opened by path
+        hazard = rioxarray.open_rasterio(hazard_file, masked=True).sel(band=1)
+    elif isinstance(hazard_file, (xr.Dataset, xr.DataArray, gpd.GeoDataFrame)):
         hazard = hazard_file.copy()
-        hazard_crs = hazard.crs
-        cell_area_m2 = _get_cell_area_m2(
-            features, hazard_crs, abs(hazard.rio.resolution()[0])
+    else:
+        raise ValueError(
+            f"Hazard should be a raster or GeoDataFrame object, {type(hazard_file)} given"
         )
-    elif isinstance(hazard_file, (xr.Dataset, xr.DataArray)):
-        hazard = hazard_file.copy()
-        hazard_crs = hazard.rio.crs
 
-        # check if crs is already in meters
+    if isinstance(hazard, gpd.GeoDataFrame):
+        hazard_crs = hazard.crs
+        cell_area_m2: float = 1  # vector hazard coverage is already in m² or m
+    else:
+        hazard_crs = hazard.rio.crs
         if _crs_is_meters(hazard_crs):
-            cell_area_m2: float | int = abs(
+            cell_area_m2 = abs(
                 (hazard.x[1].values - hazard.x[0].values)
                 * (hazard.y[0].values - hazard.y[1].values)
             )
         else:
             cell_area_m2 = 1  # polygon coverage is already in m²
 
-    elif isinstance(hazard_file, gpd.GeoDataFrame):
-        hazard = hazard_file.copy()
-        hazard_crs = hazard.crs
-        cell_area_m2 = 1  # For vector hazards, coverage is already in meters
-    else:
-        raise ValueError(
-            f"Hazard should be a raster or GeoDataFrame object, {type(hazard_file)} given"
-        )
-
     # Run exposure overlay
-    if isinstance(hazard, (rasterio.io.DatasetReader, xr.Dataset, xr.DataArray)):
+    if isinstance(hazard, (xr.Dataset, xr.DataArray)):
         features = _overlay_raster_vector(
             hazard,
             features,
@@ -801,7 +752,6 @@ def VectorExposure(
             hazard,
             features,
             hazard_value_col=hazard_value_col,
-            gridded=gridded,
             disable_progress=disable_progress,
             return_full=return_full,
         )
@@ -810,7 +760,13 @@ def VectorExposure(
 
 
 def VectorScanner(
-    hazard_file: Path | xr.Dataset | xr.DataArray | gpd.GeoDataFrame | str,
+    hazard_file: Path
+    | xr.Dataset
+    | xr.DataArray
+    | rasterio.io.DatasetReader
+    | rasterio.vrt.WarpedVRT
+    | gpd.GeoDataFrame
+    | str,
     feature_file: Path | gpd.GeoDataFrame | str,
     curve_path: Path | pd.DataFrame | str,
     maxdam_path: Path | pd.DataFrame | dict | None = None,
@@ -827,7 +783,7 @@ def VectorScanner(
     Perform vector-based direct damage assessment using hazard and exposure layers.
 
     Args:
-        hazard_file: Hazard input.
+        hazard_file: Hazard input, as for VectorExposure.
         feature_file: Exposure input.
         curve_path: Vulnerability curve(s).
         maxdam_path: Maximum damage values.
@@ -838,7 +794,7 @@ def VectorScanner(
         object_col: Column name with object type.
         hazard_value_col: Column name in vector hazard containing intensity values.
         disable_progress: Whether to suppress progress bars.
-        gridded: Whether to process in spatial chunks.
+        gridded: Whether to process raster hazards in tiles.
         extract_strategy: exactextract strategy - "feature-sequential" or "raster-sequential".
         return_full: Whether to return all features, even those with no hazard intersection.
 
@@ -899,16 +855,6 @@ def VectorScanner(
         maxdam = dict(zip(maxdam_path[:, 0], maxdam_path[:, 1]))  # ty:ignore[invalid-argument-type]
     elif isinstance(maxdam_path, dict):
         maxdam = maxdam_path
-
-    # remove features that are not part of this object type
-    # Only filter by asset_type when using OSM data
-    # is_osm_data = isinstance(feature_file, PurePath) and feature_file.suffix == ".pbf"
-
-    # if is_osm_data and asset_type is not None and asset_type in DICT_CIS_VULNERABILITY_FLOOD.keys():
-    #     unique_objects_in_asset_type = list(
-    #         DICT_CIS_VULNERABILITY_FLOOD[asset_type].keys()
-    #     )
-    #     features = features[features[object_col].isin(unique_objects_in_asset_type)]
 
     # connect maxdam to exposure
     if maxdam_path is None:

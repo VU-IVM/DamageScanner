@@ -361,7 +361,6 @@ def create_point_from_polygon(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     gdf["geometry"] = gdf["geometry"].apply(
         lambda geom: MultiPolygon([geom]) if geom.geom_type == "Polygon" else geom
     )  # convert to multipolygons in case polygons are in the df
-    # gdf.loc[gdf.geom_type == 'MultiPolygon','geometry'] = gdf.loc[assets.geom_type == 'MultiPolygon'].centroid #convert polygon to point
     gdf.loc[gdf.geom_type == "MultiPolygon", "geometry"] = gdf.loc[
         gdf.geom_type == "MultiPolygon"
     ].centroid  # convert polygon to point
