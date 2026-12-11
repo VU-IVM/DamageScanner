@@ -15,7 +15,6 @@ license-files = ["LICENSE"]
 description = "Direct damage assessments for natural hazards"
 keywords = ["GIS", "natural hazards", "damage assessment", "remote sensing", "raster", "vector", "geospatial"]
 classifiers=[
-    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Programming Language :: Python",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering :: GIS",

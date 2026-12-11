@@ -39,7 +39,7 @@ This package is (loosely) based on the original DamageScanner, which calculated 
 
 ## 📄 License
 
-This project is licensed under the GNU General Public License v3.0. See the [LICENSE](https://github.com/VU-IVM/DamageScanner/blob/master/LICENSE) file for details.
+This project is licensed under the GNU General Public License v3.0. See the [LICENSE](https://github.com/VU-IVM/DamageScanner/blob/main/LICENSE) file for details.
 
 ## 🏛️ Funding
 
