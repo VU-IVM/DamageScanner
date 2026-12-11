@@ -1059,8 +1059,9 @@ def test_one_row_raster_from_file(tmp_path: Path, gridded: bool) -> None:
     assert np.sum(out["coverage"].iloc[0]) * 100 * 100 == pytest.approx(polygon.area)
 
 
+@pytest.mark.parametrize("band", [False, True])
 @pytest.mark.parametrize("gridded", [True, False])
-def test_custom_spatial_dimension_names(gridded: bool) -> None:
+def test_custom_spatial_dimension_names(gridded: bool, band: bool) -> None:
     """Spatial dimensions with other names, set with rio.set_spatial_dims."""
     n = 50
     hazard = (
@@ -1075,6 +1076,10 @@ def test_custom_spatial_dimension_names(gridded: bool) -> None:
         .rio.set_spatial_dims(x_dim="easting", y_dim="northing")
         .rio.write_crs("EPSG:3035")
     )
+    if band:
+        hazard = hazard.expand_dims(band=[1]).rio.set_spatial_dims(
+            x_dim="easting", y_dim="northing"
+        )
     features = gpd.GeoDataFrame(
         geometry=[shapely.box(1000, 1000, 1300, 1200), shapely.Point(2050, 2050)],
         crs="EPSG:3035",
@@ -1084,3 +1089,148 @@ def test_custom_spatial_dimension_names(gridded: bool) -> None:
     )
     assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6)
     assert list(out["values"].iloc[1]) == [1.0]
+
+
+def test_metric_crs_without_epsg_code() -> None:
+    """A projected CRS in metres without an EPSG code is not taken as lon/lat."""
+    crs = rasterio.crs.CRS.from_proj4("+proj=laea +lat_0=52 +lon_0=10 +units=m")
+    n = 50
+    hazard = xr.DataArray(
+        np.ones((n, n), dtype="float32"),
+        coords={"y": 4950 - np.arange(n) * 100.0, "x": 50 + np.arange(n) * 100.0},
+        dims=("y", "x"),
+    ).rio.write_crs(crs)
+    features = gpd.GeoDataFrame(
+        geometry=[shapely.box(1000, 1000, 1300, 1200)], crs=hazard.rio.crs
+    )
+    out = _overlay_raster_vector(
+        hazard, features, hazard.rio.crs, disable_progress=True
+    )
+    # coverage in cells of the projected raster: 300 x 200 m is 6 cells
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6)
+
+
+def test_hazard_without_crs_raises() -> None:
+    """Hazard data without a CRS raises instead of assuming one."""
+    hazard = xr.DataArray(
+        np.ones((10, 10), dtype="float32"),
+        coords={"y": 9.5 - np.arange(10.0), "x": 0.5 + np.arange(10.0)},
+        dims=("y", "x"),
+    )
+    features = gpd.GeoDataFrame(geometry=[shapely.box(2, 2, 4, 4)], crs="EPSG:3035")
+    with pytest.raises(ValueError, match="no CRS"):
+        _overlay_raster_vector(hazard, features, hazard.rio.crs, disable_progress=True)
+
+    hazard_vector = gpd.GeoDataFrame(
+        {"band_data": [1.0]}, geometry=[shapely.box(0, 0, 10, 10)]
+    )
+    with pytest.raises(ValueError, match="no CRS"):
+        _overlay_vector_vector(hazard_vector, features, disable_progress=True)
+
+
+def _small_raster(crs: str | rasterio.crs.CRS = "EPSG:3035") -> xr.DataArray:
+    """A 50 x 50 raster of ones with 100 m cells.
+
+    Args:
+        crs: CRS to write.
+
+    Returns:
+        The raster.
+    """
+    n = 50
+    return xr.DataArray(
+        np.ones((n, n), dtype="float32"),
+        coords={"y": 4950 - np.arange(n) * 100.0, "x": 50 + np.arange(n) * 100.0},
+        dims=("y", "x"),
+    ).rio.write_crs(crs)
+
+
+def test_exposure_without_crs_raises() -> None:
+    """Exposure data without a CRS raises instead of being taken as the hazard CRS."""
+    features = gpd.GeoDataFrame(geometry=[shapely.box(1000, 1000, 1300, 1200)])
+    with pytest.raises(ValueError, match="Exposure data has no CRS"):
+        _overlay_raster_vector(
+            _small_raster(), features, pyproj.CRS(3035), disable_progress=True
+        )
+
+
+def test_exposure_in_other_custom_crs_is_reprojected() -> None:
+    """Two custom CRSs without EPSG code are compared as CRSs, not by EPSG code."""
+    hazard_crs = rasterio.crs.CRS.from_proj4("+proj=laea +lat_0=52 +lon_0=10 +units=m")
+    exposure_crs = pyproj.CRS.from_proj4("+proj=laea +lat_0=52 +lon_0=10.01 +units=m")
+    hazard = _small_raster(hazard_crs)
+    polygon = gpd.GeoSeries([shapely.box(1000, 1000, 1300, 1200)], crs=hazard_crs)
+    features = gpd.GeoDataFrame(geometry=polygon.to_crs(exposure_crs))
+    out = _overlay_raster_vector(
+        hazard, features, hazard.rio.crs, disable_progress=True
+    )
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6, rel=1e-3)
+
+
+def test_unsupported_geometry_type_raises() -> None:
+    """Geometry types that cannot be assessed are named in the error."""
+    features = gpd.GeoDataFrame(
+        geometry=[shapely.MultiPoint([(1000, 1000), (2000, 2000)])], crs="EPSG:3035"
+    )
+    with pytest.raises(ValueError, match="MultiPoint"):
+        _overlay_raster_vector(
+            _small_raster(), features, pyproj.CRS(3035), disable_progress=True
+        )
+
+
+def test_dataset_with_several_variables_raises() -> None:
+    """The hazard variable must be chosen by the user, not guessed."""
+    hazard = xr.Dataset({"depth": _small_raster(), "velocity": _small_raster()})
+    features = gpd.GeoDataFrame(
+        geometry=[shapely.box(1000, 1000, 1300, 1200)], crs="EPSG:3035"
+    )
+    with pytest.raises(ValueError, match="exactly one variable"):
+        _overlay_raster_vector(
+            hazard, features, pyproj.CRS(3035), disable_progress=True
+        )
+
+
+def test_raster_with_extra_dimension_raises() -> None:
+    """A raster with several bands or time steps raises; one band is fine."""
+    features = gpd.GeoDataFrame(
+        geometry=[shapely.box(1000, 1000, 1300, 1200), shapely.Point(2050, 2050)],
+        crs="EPSG:3035",
+    )
+    one_band = _small_raster().expand_dims(band=[1])
+    out = _overlay_raster_vector(
+        one_band, features, pyproj.CRS(3035), disable_progress=True
+    )
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6)
+    assert list(out["values"].iloc[1]) == [1.0]
+
+    two_bands = xr.concat([_small_raster(), _small_raster()], dim="band")
+    with pytest.raises(ValueError, match="two-dimensional"):
+        _overlay_raster_vector(
+            two_bands, features, pyproj.CRS(3035), disable_progress=True
+        )
+
+
+def test_multiband_geotiff_raises(tmp_path: Path) -> None:
+    """A GeoTIFF with several bands raises instead of using the first one."""
+    xr.concat([_small_raster(), _small_raster()], dim="band").rio.to_raster(
+        tmp_path / "hazard.tif"
+    )
+    features = gpd.GeoDataFrame(
+        {"object_type": ["house"]},
+        geometry=[shapely.box(1000, 1000, 1300, 1200)],
+        crs="EPSG:3035",
+    )
+    with pytest.raises(ValueError, match="2 bands"):
+        VectorExposure(tmp_path / "hazard.tif", features, disable_progress=True)
+
+
+def test_missing_maximum_damage_raises() -> None:
+    """Without maximum damage as argument or column, VectorScanner raises."""
+    features = gpd.GeoDataFrame(
+        {"object_type": ["house"]},
+        geometry=[shapely.box(1000, 1000, 1300, 1200)],
+        crs="EPSG:3035",
+    )
+    curves = pd.DataFrame({"house": [0.0, 1.0]}, index=[0.0, 2.0])
+    with pytest.raises(ValueError, match="maximum damage"):
+        VectorScanner(_small_raster(), features, curves, disable_progress=True)
