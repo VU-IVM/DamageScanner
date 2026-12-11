@@ -79,4 +79,4 @@ Here's an example BibTeX entry:
 ```
 
 ## License
-Copyright (C) 2026 Elco Koks & Jens de Bruijn. All versions released under the [MIT license](LICENSE).
+Copyright (C) 2026 Elco Koks & Jens de Bruijn. Released under the [GNU General Public License v3.0](LICENSE).
