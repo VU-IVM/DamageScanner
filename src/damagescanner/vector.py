@@ -1,65 +1,78 @@
 """Vector-based damage estimation functions for DamageScanner."""
 
-import traceback
+import itertools
 import warnings
+from collections.abc import Iterator
 from pathlib import Path, PurePath
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pyproj
-import rasterio
-import rasterio.sample
+import rasterio.io
+import rasterio.vrt
+import rioxarray  # noqa: F401  (registers the .rio accessor)
 import shapely
 import xarray as xr
 from exactextract import exact_extract
 from pyproj import Geod
+from rasterio.windows import Window
 from shapely.geometry import LineString, Point
 from tqdm import tqdm
+from xarray.core import indexing
 
 from damagescanner.osm import read_osm_data
 
 
-def _crs_is_meters(crs: pyproj.CRS) -> bool:
-    """Check if a CRS uses meters as its unit.
-
-    Returns:
-        True if the CRS uses meters, False otherwise.
-    """
-    try:
-        epsg_code = crs.to_epsg()
-        if epsg_code is not None:
-            return pyproj.CRS.from_epsg(epsg_code).axis_info[0].unit_name == "metre"
-        else:
-            # Fallback: check directly from the CRS axis info
-            if crs.axis_info:
-                return crs.axis_info[0].unit_name == "metre"
-            return False
-    except Exception:
-        return False
-
-
-def _ensure_list(x: None | float | np.ndarray | list) -> list:
-    """
-    Ensure a value is a Python list.
-
-    Converts numpy arrays to lists, handles None and NaN values.
+def _is_geographic(crs: pyproj.CRS | None) -> bool:
+    """Whether the hazard CRS is geographic (lon/lat).
 
     Args:
-        x: Input value (can be list, np.ndarray, None, float, or NaN).
+        crs: CRS of the hazard data, as pyproj or rasterio CRS.
 
     Returns:
-        A Python list (empty if input was None/NaN).
+        True for a geographic CRS, False for a projected one.
+
+    Raises:
+        ValueError: If the hazard data has no CRS.
     """
-    if x is None:
-        return []
-    if isinstance(x, float) and np.isnan(x):
-        return []
-    if isinstance(x, np.ndarray):
-        return x.tolist()
-    if isinstance(x, list):
-        return x
-    return []
+    if crs is None:
+        raise ValueError("Hazard data has no CRS. Set one, e.g. with rio.write_crs.")
+    return pyproj.CRS.from_user_input(crs).is_geographic
+
+
+def _metres_per_unit(crs: pyproj.CRS) -> float:
+    """Metres per coordinate unit of a projected CRS.
+
+    Projected CRSs can be in metres, feet, US survey feet or other linear units.
+
+    Args:
+        crs: Projected CRS, as pyproj or rasterio CRS.
+
+    Returns:
+        Metres per unit.
+
+    Raises:
+        ValueError: If the CRS is geographic or has no axis units.
+    """
+    crs = pyproj.CRS.from_user_input(crs)
+    if crs.is_geographic:
+        raise ValueError(f"{crs.name} is geographic; its units are not lengths.")
+    if not crs.axis_info:
+        raise ValueError(f"Hazard CRS {crs.name} has no axis units.")
+    return crs.axis_info[0].unit_conversion_factor
+
+
+def _empty_lists(index: pd.Index) -> pd.Series:
+    """An object Series with a new empty list for each index entry.
+
+    Args:
+        index: Index of the Series.
+
+    Returns:
+        Series of empty lists.
+    """
+    return pd.Series([[] for _ in index], index=index, dtype=object)
 
 
 def _convert_to_meters(feature: pd.Series) -> list[float]:
@@ -92,180 +105,160 @@ def _convert_to_meters(feature: pd.Series) -> list[float]:
     return coverage_meters
 
 
-def _get_cell_area_m2(
-    features: gpd.GeoDataFrame, hazard_crs: pyproj.CRS, hazard_resolution: float
-) -> float:
-    """
-    Estimate the area (m²) of a raster grid cell using the feature centroid and resolution.
+def _iter_raster_tiles(
+    hazard: xr.Dataset | xr.DataArray, tile_size: float
+) -> Iterator[xr.Dataset | xr.DataArray]:
+    """Yield tiles of ``tile_size`` that together hold every cell once.
+
+    Tiles are cut by array index, so neighbouring tiles share no cells. The last
+    tile along an axis holds the remaining cells and can be one cell wide; its
+    resolution then comes from the transform stored on the raster.
 
     Args:
-        features: Feature set used to center the buffer.
-        hazard_crs: Hazard raster CRS.
-        hazard_resolution: Hazard raster resolution (in degrees).
+        hazard: Hazard raster with a stored transform.
+        tile_size: Tile edge length in the units of the hazard CRS.
 
-    Returns:
-        Grid cell area in square meters.
+    Yields:
+        Subsets of the hazard raster, one per tile.
     """
-    geod = Geod(ellps="WGS84")
+    res_x, res_y = hazard.rio.resolution()
+    x_dim, y_dim = hazard.rio.x_dim, hazard.rio.y_dim
 
-    asset_point = features.geometry.iloc[0]
-    if features.crs is not None and features.crs != hazard_crs:
-        asset_point = (
-            gpd.GeoSeries([asset_point], crs=features.crs).to_crs(hazard_crs).iloc[0]
-        )
+    def index_slices(dim: str, resolution: float) -> list[slice]:
+        n_cells = hazard.sizes[dim]
+        cells_per_tile = max(1, round(tile_size / abs(resolution)))
+        return [
+            slice(start, start + cells_per_tile)
+            for start in range(0, n_cells, cells_per_tile)
+        ]
 
-    new_geom = asset_point.centroid.buffer(hazard_resolution, cap_style="square")
-
-    line_string = shapely.shortest_line(
-        Point(shapely.get_coordinates(new_geom)[0]),
-        Point(shapely.get_coordinates(new_geom)[1]),
-    )
-
-    new_for_length = LineString(
-        [Point(line_string.coords[0]), line_string.interpolate(hazard_resolution)]
-    )
-
-    resolution = geod.geometry_length(new_for_length)
-
-    return resolution * resolution
-
-
-def _create_grid(bbox: shapely.Geometry, height: float) -> np.ndarray:
-    """
-    Create a regular vector grid over a bounding box.
-
-    Args:
-        bbox: The bounding box to cover.
-        height: Cell height (assumed square cells).
-
-    Returns:
-        List of shapely Polygon grid cells.
-    """
-    # set xmin,ymin,xmax,and ymax of the grid
-    xmin, ymin = shapely.total_bounds(bbox)[0], shapely.total_bounds(bbox)[1]
-    xmax, ymax = shapely.total_bounds(bbox)[2], shapely.total_bounds(bbox)[3]
-
-    # estimate total rows and columns
-    rows = int(np.ceil((ymax - ymin) / height))
-    cols = int(np.ceil((xmax - xmin) / height))
-
-    # set corner points
-    x_left_origin = xmin
-    x_right_origin = xmin + height
-    y_top_origin = ymax
-    y_bottom_origin = ymax - height
-
-    # create actual grid
-    res_geoms = []
-    for countcols in range(cols):
-        y_top = y_top_origin
-        y_bottom = y_bottom_origin
-        for countrows in range(rows):
-            res_geoms.append(
-                (
-                    (
-                        (x_left_origin, y_top),
-                        (x_right_origin, y_top),
-                        (x_right_origin, y_bottom),
-                        (x_left_origin, y_bottom),
-                    )
-                )
+    for xs in index_slices(x_dim, res_x):
+        for ys in index_slices(y_dim, res_y):
+            # isel drops spatial dimension names set with rio.set_spatial_dims
+            yield hazard.isel({x_dim: xs, y_dim: ys}).rio.set_spatial_dims(
+                x_dim=x_dim, y_dim=y_dim
             )
-            y_top = y_top - height
-            y_bottom = y_bottom - height
-        x_left_origin = x_left_origin + height
-        x_right_origin = x_right_origin + height
-
-    # return grid as shapely polygons
-    return shapely.polygons(res_geoms)
 
 
 def _remove_duplicates(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Merge duplicate features by concatenating coverage and values.
+    Merge the results of features that span several tiles.
+
+    Tiles do not share cells, so the cell lists of one feature can be concatenated.
 
     Args:
-        df: DataFrame with possible duplicate index entries.
+        df: DataFrame of list columns, possibly with repeated index entries.
 
     Returns:
-        De-duplicated DataFrame.
+        DataFrame with one row per feature.
     """
-    no_duplicates = []
-    for row in df.groupby(level=0):
-        if len(row[1]) == 1:
-            no_duplicates.append(
-                [
-                    row[0],
-                    row[1]["coverage"].values[0],
-                    row[1]["values"].values[0],
-                ]
-            )
-        elif len(row[1]) > 1:
-            # concatenate coverage column lists
-            import itertools
-
-            cov_all = list(itertools.chain.from_iterable(row[1]["coverage"].values))
-            # concatenate values column lists
-            val_all = list(itertools.chain.from_iterable(row[1]["values"].values))
-
-            # append to no_duplicates with new cov_sum and val_sum
-            no_duplicates.append([row[0], cov_all, val_all])
-
-    df_no_duplicates = pd.DataFrame(
-        no_duplicates, columns=["index", "coverage", "values"]
-    ).set_index("index")
-
-    return df_no_duplicates
+    duplicated = df.index.duplicated(keep=False)
+    merged = (
+        df[duplicated]
+        .groupby(level=0)
+        .agg(lambda cells: list(itertools.chain.from_iterable(cells)))
+    )
+    return pd.concat([df[~duplicated], merged]).sort_index()
 
 
-def _reproject(
-    hazard: xr.Dataset | xr.DataArray,
-    features: gpd.GeoDataFrame,
-    hazard_crs: pyproj.CRS,
-) -> tuple[xr.Dataset | xr.DataArray, gpd.GeoDataFrame, str]:
+def _sample_points(
+    hazard: xr.DataArray, points: gpd.GeoSeries, block_size: int = 2048
+) -> np.ndarray:
     """
-    Reproject features to match hazard CRS. Also infers a suitable UTM CRS.
+    Get the hazard value of the cell that holds each point.
+
+    The raster is read one block at a time, so it does not have to fit in memory.
 
     Args:
-        hazard: Hazard dataset.
-        features: Exposure features.
-        hazard_crs: Coordinate system of hazard layer.
+        hazard: Two-dimensional hazard raster.
+        points: Point geometries in the hazard CRS.
+        block_size: Edge length of the blocks that are read, in cells.
 
     Returns:
-        tuple: (hazard, reprojected_features, approximate_crs)
+        Hazard value per point, NaN for points outside the raster.
     """
-    bounds = features.total_bounds
-
-    bbox = shapely.box(bounds[0], bounds[1], bounds[2], bounds[3])
-
-    centre_point = bbox.centroid
-    lat = shapely.get_y(centre_point)
-    lon = shapely.get_x(centre_point)
-
-    # formula below based on :https://gis.stackexchange.com/a/190209/80697
-
-    approximate_crs = "EPSG:" + str(
-        int(32700 - np.round((45 + lat) / 90, 0) * 100 + np.round((183 + lon) / 6, 0))
+    x_dim, y_dim = hazard.rio.x_dim, hazard.rio.y_dim
+    cols, rows = ~hazard.rio.transform() * (points.x.values, points.y.values)
+    cols, rows = np.floor(cols).astype(int), np.floor(rows).astype(int)
+    values = np.full(len(points), np.nan)
+    inside = np.flatnonzero(
+        (cols >= 0)
+        & (cols < hazard.sizes[x_dim])
+        & (rows >= 0)
+        & (rows < hazard.sizes[y_dim])
     )
 
-    # reproject if needed
+    block = (rows[inside] // block_size) * (hazard.sizes[x_dim] // block_size + 1) + (
+        cols[inside] // block_size
+    )
+    order = np.argsort(block)
+    for points_in_block in np.split(
+        inside[order], np.flatnonzero(np.diff(block[order])) + 1
+    ):
+        if len(points_in_block) == 0:
+            continue
+        row0 = rows[points_in_block[0]] // block_size * block_size
+        col0 = cols[points_in_block[0]] // block_size * block_size
+        window = (
+            hazard.isel(
+                {
+                    y_dim: slice(row0, row0 + block_size),
+                    x_dim: slice(col0, col0 + block_size),
+                }
+            )
+            .transpose(y_dim, x_dim)
+            .values
+        )
+        values[points_in_block] = window[
+            rows[points_in_block] - row0, cols[points_in_block] - col0
+        ]
+    return values
 
-    if hazard_crs.to_epsg() == features.crs.to_epsg():
-        return hazard, features, approximate_crs
 
-    else:
-        features = features.to_crs(hazard_crs)
-        return hazard, features, approximate_crs
+def _extract(
+    hazard: xr.Dataset | xr.DataArray,
+    features: gpd.GeoDataFrame,
+    geographic: bool,
+    strategy: str,
+) -> pd.DataFrame:
+    """
+    Extract the cells covered by each feature with exactextract.
+
+    On geographic rasters the coverage of polygons is the covered area in m²
+    (spherical cell area). For lines, coverage is the length in each cell.
+
+    Args:
+        hazard: Hazard raster.
+        features: Polygon and line features.
+        geographic: Whether the hazard CRS is geographic.
+        strategy: exactextract strategy.
+
+    Returns:
+        DataFrame with `coverage` and `values` lists, indexed like `features`.
+    """
+    ops = ["coverage", "values"]
+    if geographic:
+        ops.append("area_m2=coverage(coverage_weight=area_spherical_m2)")
+    result = exact_extract(
+        hazard, features[["geometry"]], ops, output="pandas", strategy=strategy
+    )
+    result.index = features.index
+    if geographic:
+        is_polygon = features.geom_type.isin(["Polygon", "MultiPolygon"])
+        result.loc[is_polygon, "coverage"] = result.loc[is_polygon, "area_m2"]
+        result = result.drop(columns="area_m2")
+    return result.map(np.ndarray.tolist)
 
 
 def _overlay_raster_vector(
-    hazard: xr.Dataset | xr.DataArray | rasterio.DatasetReader,
+    hazard: xr.Dataset | xr.DataArray,
     features: gpd.GeoDataFrame,
     hazard_crs: pyproj.CRS,
     gridded: bool = True,
     disable_progress: bool = False,
     extract_strategy: str = "raster-sequential",
     return_full: bool = True,
+    tile_size: float | None = None,
 ) -> gpd.GeoDataFrame:
     """
     Overlay raster hazard data on vector exposure features.
@@ -274,21 +267,51 @@ def _overlay_raster_vector(
         hazard: Raster hazard layer.
         features: Vector exposure features.
         hazard_crs: CRS of hazard data.
-        gridded: Whether to process in spatial chunks.
+        gridded: Whether to process raster hazards in tiles.
         disable_progress: Disable tqdm progress bar.
         extract_strategy: exactextract strategy - "feature-sequential" or "raster-sequential".
         return_full: Whether to return all features, even those with no hazard intersection.
+        tile_size: Tile edge length in the units of the hazard CRS, when gridded.
+            Defaults to 50 km for projected and 0.5 degrees for geographic rasters.
 
     Returns:
         Exposure features with added `coverage` and `values`.
+
+    Raises:
+        ValueError: If the hazard data has no CRS.
     """
-    # make sure the hazard data has a crs
-    if hazard_crs.to_epsg() is None:
-        RuntimeWarning(
-            "Hazard crs is not correctly defined. We will now assume it is EPSG:4326"
+    if hazard_crs is None:
+        raise ValueError("Hazard data has no CRS. Set one, e.g. with rio.write_crs.")
+
+    if isinstance(hazard, xr.Dataset):
+        if len(hazard.data_vars) != 1:
+            raise ValueError(
+                "Hazard dataset must have exactly one variable, found "
+                f"{list(hazard.data_vars)}. Select one, e.g. hazard['name']."
+            )
+        (hazard,) = hazard.data_vars.values()
+    if isinstance(hazard, xr.DataArray):
+        x_dim, y_dim = hazard.rio.x_dim, hazard.rio.y_dim
+        other_dims = [d for d in hazard.dims if d not in (x_dim, y_dim)]
+        if any(hazard.sizes[d] > 1 for d in other_dims):
+            raise ValueError(
+                f"Hazard raster must be two-dimensional, found dimensions {dict(hazard.sizes)}. "
+                "Select one value along the other dimensions, e.g. with .isel."
+            )
+        # squeeze drops spatial dimension names set with rio.set_spatial_dims
+        hazard = hazard.squeeze(other_dims).rio.set_spatial_dims(
+            x_dim=x_dim, y_dim=y_dim
         )
-        hazard = hazard.rio.write_crs("EPSG:4326")
-        hazard_crs = pyproj.CRS.from_epsg(4326)
+
+    # rioxarray keeps the transform of the file it was read from, which no longer
+    # fits the coordinates after operations such as sortby
+    if isinstance(hazard, xr.DataArray):
+        if min(hazard.sizes[hazard.rio.x_dim], hazard.sizes[hazard.rio.y_dim]) > 1:
+            hazard = hazard.rio.write_transform(hazard.rio.transform(recalc=True))
+        else:
+            # one coordinate gives no resolution: this raises unless the raster
+            # has a stored transform
+            hazard.rio.resolution()
 
     area_and_line_objects = features.geom_type.isin(
         ["Polygon", "MultiPolygon", "LineString", "MultiLineString"]
@@ -296,63 +319,30 @@ def _overlay_raster_vector(
 
     point_objects = features.geom_type == "Point"
 
-    # make sure they are both in the same coordinate system
-    hazard, features, approximate_crs = _reproject(hazard, features, hazard_crs)
+    if features.crs is None:
+        raise ValueError("Exposure data has no CRS. Set one, e.g. with set_crs.")
+    if features.crs != hazard_crs:
+        features = features.to_crs(hazard_crs)
 
-    # Check if the exposure data contains any area or line objects
-    assert area_and_line_objects.sum() + point_objects.sum() == len(features)
+    if not (area_and_line_objects | point_objects).all():
+        unsupported = sorted(
+            set(features.geom_type[~(area_and_line_objects | point_objects)])
+        )
+        raise ValueError(
+            f"Unsupported geometry types in the exposure data: {unsupported}. "
+            "Use Point, LineString, MultiLineString, Polygon or MultiPolygon."
+        )
+
+    features["values"] = _empty_lists(features.index)
+    features["coverage"] = _empty_lists(features.index)
 
     if point_objects.sum() > 0:
-        # if hazard data is a rasterio object:
-        if isinstance(hazard, rasterio.io.DatasetReader):
-            values = np.array(
-                [
-                    value[0]
-                    for value in rasterio.sample.sample_gen(
-                        hazard,
-                        [
-                            (point.x, point.y)
-                            for point in features[point_objects].geometry
-                        ],
-                    )
-                ]
-            )
-
-        # if hazard data is a xarray object:
-        else:
-            result = hazard.sel(
-                {
-                    hazard.rio.x_dim: xr.DataArray(features[point_objects].geometry.x),
-                    hazard.rio.y_dim: xr.DataArray(features[point_objects].geometry.y),
-                },
-                method="nearest",
-            )
-
-            # Convert to DataArray only if it's a Dataset
-            if isinstance(result, xr.Dataset):
-                result = result.to_dataarray()
-
-            values = result.values.flatten()
+        values = _sample_points(hazard, features[point_objects].geometry)
 
         # Convert values to lists directly (to match polygon/line format)
         values_as_lists = [[v] if v > 0 else [] for v in values]
         coverage_as_lists = [[1] if v > 0 else [] for v in values]
 
-        # Initialize columns as object dtype if they don't exist
-        if "values" not in features.columns:
-            features["values"] = pd.Series(
-                [None] * len(features), index=features.index, dtype=object
-            )
-        if "coverage" not in features.columns:
-            features["coverage"] = pd.Series(
-                [None] * len(features), index=features.index, dtype=object
-            )
-
-        # Convert to object dtype to hold lists
-        features["values"] = features["values"].astype(object)
-        features["coverage"] = features["coverage"].astype(object)
-
-        # Assign using a temporary Series with matching index
         point_idx = features.index[point_objects]
         features.loc[point_idx, "values"] = pd.Series(
             values_as_lists, index=point_idx
@@ -361,35 +351,16 @@ def _overlay_raster_vector(
             coverage_as_lists, index=point_idx
         ).values
 
-    output_type: str = "pandas"
-    include_geom: bool = False
+    geographic = _is_geographic(hazard_crs)
 
     if not gridded:
         if area_and_line_objects.sum() > 0:
-            values_and_coverage_per_area_and_line_object = exact_extract(
+            values_and_coverage_per_area_and_line_object = _extract(
                 hazard,
-                features[area_and_line_objects][["geometry"]],  # only pass the geometry
-                ["coverage", "values"],
-                include_geom=include_geom,
-                output=output_type,
-                strategy=extract_strategy,
+                features[area_and_line_objects],
+                geographic,
+                extract_strategy,
             )
-
-            # Set the index to match the features (like gridded case does)
-            values_and_coverage_per_area_and_line_object.index = features[
-                area_and_line_objects
-            ].index
-
-            # Initialize columns as object dtype if they don't exist
-            if "values" not in features.columns:
-                features["values"] = pd.Series(
-                    [None] * len(features), index=features.index, dtype=object
-                )
-            if "coverage" not in features.columns:
-                features["coverage"] = pd.Series(
-                    [None] * len(features), index=features.index, dtype=object
-                )
-
             features.loc[area_and_line_objects, "coverage"] = (
                 values_and_coverage_per_area_and_line_object["coverage"]
             )
@@ -399,121 +370,54 @@ def _overlay_raster_vector(
 
     elif gridded:
         if area_and_line_objects.sum() > 0:
-            if _crs_is_meters(hazard_crs):
-                grid_cell_size = 50000  # in meters
-            else:
-                grid_cell_size = 0.5  # in degrees
-
-            # create grid
-            bbox = shapely.box(
-                hazard.rio.bounds()[0],
-                hazard.rio.bounds()[1],
-                hazard.rio.bounds()[2],
-                hazard.rio.bounds()[3],
-            )
-
-            grid = _create_grid(bbox, grid_cell_size)
-
-            # get all bounds
-            all_bounds = gpd.GeoDataFrame(grid, columns=["geometry"]).bounds
-
+            if tile_size is None:
+                tile_size = 0.5 if geographic else 50_000 / _metres_per_unit(hazard_crs)
             collect_overlay = []
-
-            # loop over all grids
-            for bounds in tqdm(
-                all_bounds.itertuples(),
-                total=len(all_bounds),
+            tiles = list(_iter_raster_tiles(hazard, tile_size))
+            for subset_hazard in tqdm(
+                tiles,
                 desc="Overlay raster with vector",
                 disable=disable_progress,
             ):
-                try:
-                    # subset hazard
-                    subset_hazard = hazard.rio.clip_box(
-                        minx=bounds.minx,
-                        miny=bounds.miny,
-                        maxx=bounds.maxx,
-                        maxy=bounds.maxy,
-                    )
+                sub_bbox = shapely.box(*subset_hazard.rio.bounds())
 
-                    sub_bbox = shapely.box(
-                        bounds.minx, bounds.miny, bounds.maxx, bounds.maxy
-                    )
-
-                    # subset features
-                    # subset_features = gpd.clip(features, sub_bbox)  # list(bounds)[1:])
-
-                    candidate_idx = features.sindex.query(
-                        sub_bbox, predicate="intersects"
-                    )
-                    subset_features = features.iloc[candidate_idx]
-
-                    subset_area_and_line_objects = subset_features.geom_type.isin(
+                candidate_idx = features.sindex.query(sub_bbox, predicate="intersects")
+                subset_features = features.iloc[candidate_idx]
+                subset_features = subset_features[
+                    subset_features.geom_type.isin(
                         ["Polygon", "MultiPolygon", "LineString", "MultiLineString"]
-                    ).values
-
-                    if len(subset_features) == 0:
-                        continue
-
-                    values_and_coverage_per_area_and_line_object = exact_extract(
-                        subset_hazard,
-                        subset_features[subset_area_and_line_objects][
-                            ["geometry"]
-                        ],  # only pass the geometry
-                        ["coverage", "values"],
-                        include_geom=include_geom,
-                        output=output_type,
-                        strategy=extract_strategy,
                     )
+                ]
+                if len(subset_features) == 0:
+                    continue
 
-                    # make sure we can connect the results with the features
-                    values_and_coverage_per_area_and_line_object.index = (
-                        subset_features[subset_area_and_line_objects].index
+                collect_overlay.append(
+                    _extract(
+                        subset_hazard, subset_features, geographic, extract_strategy
                     )
-                    collect_overlay.append(values_and_coverage_per_area_and_line_object)
-
-                except Exception:
-                    get_error = traceback.format_exc()
-                    error_to_ignore = "At least one of the clipped raster x,y coordinates has only one point."
-                    if error_to_ignore not in get_error:
-                        traceback.print_exc()
-
-            if len(collect_overlay) == 0:
-                df: pd.DataFrame = pd.DataFrame(
-                    columns=["coverage", "values"], dtype=object
                 )
-            else:
-                df: pd.DataFrame = pd.concat(collect_overlay).sort_index()
 
-            # remove duplicates
-            df_no_duplicates = _remove_duplicates(df)
+            if collect_overlay:
+                merged = _remove_duplicates(pd.concat(collect_overlay))
+                features.loc[merged.index, "coverage"] = merged["coverage"]
+                features.loc[merged.index, "values"] = merged["values"]
 
-            ## add features to the original features
-            features.loc[df_no_duplicates.index, "coverage"] = df_no_duplicates[
-                "coverage"
-            ]
-
-            features.loc[df_no_duplicates.index, "values"] = df_no_duplicates["values"]
-
-    # Sometimes, with large datasets, a feature may have been excluded from the bbox
-    # this has resulted in a null value for the coverage and values. We remove these features.
     if not return_full:
-        features = features[~features["values"].isnull()]
+        features = features[features["values"].map(len) > 0]
 
-        # only keep features with values
-        features = features[features["values"].apply(lambda x: len(x) > 0)]
-
-    else:
-        # If we return all features, ensure values and coverage are at least empty lists
-        features["values"] = features["values"].apply(_ensure_list)
-        features["coverage"] = features["coverage"].apply(_ensure_list)
-
-    # convert coverage to meters, only do this if the crs is not in meters
-    if not _crs_is_meters(hazard_crs):
+    # line coverage is a length in CRS units; convert it to metres
+    if geographic:
         tqdm.pandas(desc="convert coverage to meters", disable=disable_progress)
 
         features.loc[:, "coverage"] = features.progress_apply(
             lambda feature: _convert_to_meters(feature), axis=1
         )
+    elif (metres_per_unit := _metres_per_unit(hazard_crs)) != 1:
+        is_line = features.geom_type.isin(["LineString", "MultiLineString"])
+        features["coverage"] = [
+            [length * metres_per_unit for length in coverage] if line else coverage
+            for coverage, line in zip(features["coverage"], is_line)
+        ]
 
     return features
 
@@ -522,7 +426,6 @@ def _overlay_vector_vector(
     hazard: gpd.GeoDataFrame,
     features: gpd.GeoDataFrame,
     hazard_value_col: str = "band_data",
-    gridded: bool = False,
     disable_progress: bool = False,
     return_full: bool = True,
 ) -> gpd.GeoDataFrame:
@@ -533,22 +436,21 @@ def _overlay_vector_vector(
         hazard: Hazard vector features with geometry and value column.
         features: Exposure vector features.
         hazard_value_col: Column name in hazard containing intensity values.
-        gridded: Chunk processing toggle (not yet implemented).
         disable_progress: Disable tqdm progress bar.
         return_full: Whether to return all features, even those with no hazard intersection.
 
     Returns:
         Features with added `coverage` and `values` columns.
+
+    Raises:
+        ValueError: If the hazard data has no CRS.
     """
     # Store original CRS for later conversion
     original_crs = features.crs
 
     # Make sure the hazard data has a crs
-    if hazard.crs is None or hazard.crs.to_epsg() is None:
-        warnings.warn(
-            "Hazard CRS is not correctly defined. We will now assume it is EPSG:4326"
-        )
-        hazard = hazard.set_crs("EPSG:4326")  # ty:ignore[invalid-assignment]
+    if hazard.crs is None:
+        raise ValueError("Hazard data has no CRS. Set one, e.g. with set_crs.")
 
     hazard_crs = hazard.crs
 
@@ -556,22 +458,14 @@ def _overlay_vector_vector(
     if features.crs != hazard_crs:
         features = features.to_crs(hazard_crs)
 
-    # Reproject both to a metric CRS for accurate area/length calculations
-    if not _crs_is_meters(hazard_crs):
-        # Use a common metric CRS (EPSG:3035 for Europe, or estimate from centroid)
-        centroid = features.geometry.union_all().centroid
-        utm_zone = int((centroid.x + 180) / 6) + 1
-        hemisphere = "north" if centroid.y >= 0 else "south"
-        metric_crs = (
-            f"EPSG:{32600 + utm_zone if hemisphere == 'north' else 32700 + utm_zone}"
-        )
-
-        hazard_metric = hazard.to_crs(metric_crs)
-        features_metric = features.to_crs(metric_crs)
-    else:
+    # areas and lengths in metres: reproject unless the CRS is projected in metres
+    if not _is_geographic(hazard_crs) and _metres_per_unit(hazard_crs) == 1:
         hazard_metric = hazard
         features_metric = features
-        metric_crs = hazard_crs
+    else:
+        metric_crs = features.estimate_utm_crs()
+        hazard_metric = hazard.to_crs(metric_crs)
+        features_metric = features.to_crs(metric_crs)
 
     # Identify geometry types
     area_objects = features_metric.geom_type.isin(["Polygon", "MultiPolygon"])
@@ -580,13 +474,8 @@ def _overlay_vector_vector(
 
     area_and_line_objects = area_objects | line_objects
 
-    # Initialize columns as object dtype to hold lists
-    features["values"] = pd.Series(
-        [None] * len(features), index=features.index, dtype=object
-    )
-    features["coverage"] = pd.Series(
-        [None] * len(features), index=features.index, dtype=object
-    )
+    features["values"] = _empty_lists(features.index)
+    features["coverage"] = _empty_lists(features.index)
 
     # Build spatial index for hazard
     hazard_tree = shapely.STRtree(hazard_metric.geometry.values)
@@ -614,15 +503,8 @@ def _overlay_vector_vector(
                 valid_mask = ~np.isnan(hazard_values) & (hazard_values > 0)
                 hazard_values = hazard_values[valid_mask].tolist()
 
-                if len(hazard_values) > 0:
-                    features.at[idx, "values"] = hazard_values
-                    features.at[idx, "coverage"] = [1.0] * len(hazard_values)
-                else:
-                    features.at[idx, "values"] = []
-                    features.at[idx, "coverage"] = []
-            else:
-                features.at[idx, "values"] = []
-                features.at[idx, "coverage"] = []
+                features.at[idx, "values"] = hazard_values
+                features.at[idx, "coverage"] = [1.0] * len(hazard_values)
 
     # Handle area and line objects
     if area_and_line_objects.sum() > 0:
@@ -643,8 +525,6 @@ def _overlay_vector_vector(
             candidate_idx = hazard_tree.query(feature_geom, predicate="intersects")
 
             if len(candidate_idx) == 0:
-                features.at[idx, "values"] = []
-                features.at[idx, "coverage"] = []
                 continue
 
             # Get intersecting hazard features
@@ -661,11 +541,7 @@ def _overlay_vector_vector(
                 if pd.isna(h_value) or h_value <= 0:
                     continue
 
-                # Calculate actual intersection
-                try:
-                    intersection = shapely.intersection(feature_geom, h_geom)
-                except Exception:
-                    continue
+                intersection = shapely.intersection(feature_geom, h_geom)
 
                 if intersection.is_empty:
                     continue
@@ -683,18 +559,8 @@ def _overlay_vector_vector(
             features.at[idx, "values"] = values_list
             features.at[idx, "coverage"] = coverage_list
 
-    # Remove features with no values
     if not return_full:
-        features = features[~features["values"].isnull()]
-        features = features[features["values"].apply(lambda x: len(x) > 0)]
-    else:
-        # If we return all features, ensure values and coverage are at least empty lists
-        features["values"] = features["values"].apply(
-            lambda x: x if x is not None else []
-        )
-        features["coverage"] = features["coverage"].apply(
-            lambda x: x if x is not None else []
-        )
+        features = features[features["values"].map(len) > 0]
 
     # Restore original CRS
     if features.crs != original_crs:
@@ -718,15 +584,22 @@ def _estimate_damage(
         object_col: Name of the object type column.
         cell_area_m2: Area per grid cell in m² (for polygons).
 
+    Features whose object type has no curve in ``curves`` get NaN damage,
+    not 0, which is the damage of an asset that is exposed but undamaged.
+
     Returns:
         Exposure data with added `damage` column.
     """
-    features["damage"] = features.progress_apply(
-        lambda _object: _get_damage_per_object(
-            _object, curves, object_col, cell_area_m2
-        ),
-        axis=1,
-    )
+    applicable = features[object_col].isin(curves.columns)
+    damage = pd.Series(np.nan, index=features.index, dtype=float)
+    if applicable.any():
+        damage[applicable] = features[applicable].progress_apply(
+            lambda _object: _get_damage_per_object(
+                _object, curves, object_col, cell_area_m2
+            ),
+            axis=1,
+        )
+    features["damage"] = damage
 
     return features
 
@@ -767,11 +640,103 @@ def _get_damage_per_object(
     )
 
 
+class _RasterioBandArray(xr.backends.BackendArray):
+    """Lazy view of band 1 of an open rasterio dataset.
+
+    Reads only the window that is indexed, from the dataset as it was opened,
+    with nodata (and masked cells) as NaN and scale and offset applied, like
+    ``xr.open_dataset(engine="rasterio")`` does for a file.
+    """
+
+    def __init__(
+        self, dataset: rasterio.io.DatasetReader | rasterio.vrt.WarpedVRT
+    ) -> None:
+        self.dataset = dataset
+        self.shape = (dataset.height, dataset.width)
+        self.dtype = np.result_type(np.dtype(dataset.dtypes[0]), np.float32)
+        self.scale = dataset.scales[0]
+        self.offset = dataset.offsets[0]
+
+    def __deepcopy__(self, memo: dict) -> "_RasterioBandArray":
+        # a read-only view of the open dataset, which cannot be copied
+        return self
+
+    def __getitem__(self, key: indexing.ExplicitIndexer) -> np.ndarray:
+        return indexing.explicit_indexing_adapter(
+            key, self.shape, indexing.IndexingSupport.BASIC, self._read
+        )
+
+    def _read(self, key: tuple) -> np.ndarray:
+        rows, cols = (range(n)[k] for n, k in zip(self.shape, key))
+        r, c = np.atleast_1d(rows), np.atleast_1d(cols)
+        if r.size and c.size:
+            window = Window(
+                c.min(), r.min(), c.max() - c.min() + 1, r.max() - r.min() + 1
+            )
+            data = self.dataset.read(1, window=window, masked=True)
+            data = data.astype(self.dtype).filled(np.nan) * self.scale + self.offset
+            values = data[np.ix_(r - r.min(), c - c.min())]
+        else:
+            values = np.empty((r.size, c.size), self.dtype)
+        # an integer index drops its dimension
+        return values[
+            tuple(0 if np.ndim(k) == 0 else slice(None) for k in (rows, cols))
+        ]
+
+
+def _lazy_data_array(
+    dataset: rasterio.io.DatasetReader | rasterio.vrt.WarpedVRT,
+) -> xr.DataArray:
+    """Wrap band 1 of an open rasterio dataset in a lazy DataArray.
+
+    The dataset is read as it was opened (open options, overview level,
+    MemoryFile, warping). It must stay open while the hazard is used.
+
+    Args:
+        dataset: Open rasterio dataset or WarpedVRT.
+
+    Returns:
+        DataArray with x and y cell-centre coordinates, CRS and transform.
+
+    Raises:
+        ValueError: If the raster is rotated or sheared.
+    """
+    transform = dataset.transform
+    if transform.b != 0 or transform.d != 0:
+        raise ValueError("Rotated or sheared hazard rasters are not supported.")
+    x = transform.c + transform.a * (np.arange(dataset.width) + 0.5)
+    y = transform.f + transform.e * (np.arange(dataset.height) + 0.5)
+    variable = xr.Variable(
+        ("y", "x"), indexing.LazilyIndexedArray(_RasterioBandArray(dataset))
+    )
+    hazard = xr.DataArray(variable, coords={"y": y, "x": x})
+    if dataset.crs is not None:
+        hazard = hazard.rio.write_crs(dataset.crs)
+    return hazard.rio.write_transform(transform)
+
+
+def _check_one_band(n_bands: int) -> None:
+    """Raise if a hazard raster does not have exactly one band.
+
+    Args:
+        n_bands: Number of bands of the hazard raster.
+
+    Raises:
+        ValueError: If the raster has more than one band.
+    """
+    if n_bands != 1:
+        raise ValueError(
+            f"Hazard file has {n_bands} bands; DamageScanner needs one. "
+            "Open the file yourself, select a band and pass the DataArray."
+        )
+
+
 def VectorExposure(
     hazard_file: Path
     | xr.Dataset
     | xr.DataArray
-    | rasterio.DatasetReader
+    | rasterio.io.DatasetReader
+    | rasterio.vrt.WarpedVRT
     | gpd.GeoDataFrame,
     feature_file: Path | gpd.GeoDataFrame | pd.DataFrame | str,
     asset_type: str | None = "roads",
@@ -786,13 +751,14 @@ def VectorExposure(
     Load and overlay vector or raster hazard with vector exposure data.
 
     Args:
-        hazard_file: Hazard input.
+        hazard_file: Hazard input: a raster or vector file, an xarray object, an
+            open rasterio dataset (also a WarpedVRT), or a GeoDataFrame.
         feature_file: Exposure input.
         asset_type: Infrastructure category (only for OSM).
         object_col: Name of the object type column.
         hazard_value_col: Column name in vector hazard containing intensity values.
         disable_progress: Whether to suppress progress bars.
-        gridded: Whether to process in spatial chunks.
+        gridded: Whether to process raster hazards in tiles.
         extract_strategy: exactextract strategy - "feature-sequential" or "raster-sequential".
         return_full: Whether to return all features, even those with no hazard intersection.
 
@@ -839,68 +805,40 @@ def VectorExposure(
         if hazard_file.suffix in [".tif", ".tiff", ".nc"]:
             hazard = xr.open_dataset(hazard_file, engine="rasterio")
             if hazard_file.suffix in (".tif", ".tiff"):
-                assert hazard.band.size == 1, (
-                    "Hazard data should only contain one band. If you have multiple bands, please select one band using the `band` argument."
-                )
+                _check_one_band(hazard.band.size)
                 hazard = hazard["band_data"].sel(band=1)
-            hazard_crs = hazard.rio.crs
-
-            # check if crs is already in meters
-            if _crs_is_meters(hazard_crs):
-                cell_area_m2: int | float = abs(
-                    (hazard.x[1].values - hazard.x[0].values)
-                    * (hazard.y[0].values - hazard.y[1].values)
-                )
-            else:
-                cell_area_m2: int | float = _get_cell_area_m2(
-                    features, hazard_crs, abs(hazard.rio.resolution()[0])
-                )
-
         elif hazard_file.suffix in [".shp", ".gpkg"]:
             hazard = gpd.read_file(hazard_file)
-            hazard_crs = hazard.crs
-            cell_area_m2 = 1  # For vector hazards, coverage is already in meters
         elif hazard_file.suffix == ".parquet":
             hazard = gpd.read_parquet(hazard_file)
-            hazard_crs = hazard.crs
-            cell_area_m2 = 1  # For vector hazards, coverage is already in meters
         else:
             raise ValueError(
                 "hazard data should either be a geotiff, netcdf, shapefile, geopackage or parquet file"
             )
-    elif isinstance(hazard_file, rasterio.io.DatasetReader):
-        hazard = hazard_file.copy()
-        hazard_crs = hazard.crs
-        cell_area_m2 = _get_cell_area_m2(
-            features, hazard_crs, abs(hazard.rio.resolution()[0])
-        )
-    elif isinstance(hazard_file, (xr.Dataset, xr.DataArray)):
-        hazard = hazard_file.copy()
-        hazard_crs = hazard.rio.crs
-
-        # check if crs is already in meters
-        if _crs_is_meters(hazard_crs):
-            cell_area_m2: float | int = abs(
-                (hazard.x[1].values - hazard.x[0].values)
-                * (hazard.y[0].values - hazard.y[1].values)
-            )
-        # if not, extract it more cumbersome
-        else:
-            cell_area_m2 = _get_cell_area_m2(
-                features, hazard_crs, abs(hazard.rio.resolution()[0])
-            )
-
-    elif isinstance(hazard_file, gpd.GeoDataFrame):
-        hazard = hazard_file.copy()
-        hazard_crs = hazard.crs
-        cell_area_m2 = 1  # For vector hazards, coverage is already in meters
+    elif isinstance(hazard_file, (rasterio.io.DatasetReader, rasterio.vrt.WarpedVRT)):
+        _check_one_band(hazard_file.count)
+        hazard = _lazy_data_array(hazard_file)
+    elif isinstance(hazard_file, (xr.Dataset, xr.DataArray, gpd.GeoDataFrame)):
+        # not copied: the overlay does not change the hazard
+        hazard = hazard_file
     else:
         raise ValueError(
             f"Hazard should be a raster or GeoDataFrame object, {type(hazard_file)} given"
         )
 
+    if isinstance(hazard, gpd.GeoDataFrame):
+        hazard_crs = hazard.crs
+        cell_area_m2: float = 1  # vector hazard coverage is already in m² or m
+    else:
+        hazard_crs = hazard.rio.crs
+        if _is_geographic(hazard_crs):
+            cell_area_m2 = 1  # polygon coverage is already in m²
+        else:
+            res_x, res_y = hazard.rio.resolution()
+            cell_area_m2 = abs(res_x * res_y) * _metres_per_unit(hazard_crs) ** 2
+
     # Run exposure overlay
-    if isinstance(hazard, (rasterio.io.DatasetReader, xr.Dataset, xr.DataArray)):
+    if isinstance(hazard, (xr.Dataset, xr.DataArray)):
         features = _overlay_raster_vector(
             hazard,
             features,
@@ -916,7 +854,6 @@ def VectorExposure(
             hazard,
             features,
             hazard_value_col=hazard_value_col,
-            gridded=gridded,
             disable_progress=disable_progress,
             return_full=return_full,
         )
@@ -925,7 +862,13 @@ def VectorExposure(
 
 
 def VectorScanner(
-    hazard_file: Path | xr.Dataset | xr.DataArray | gpd.GeoDataFrame | str,
+    hazard_file: Path
+    | xr.Dataset
+    | xr.DataArray
+    | rasterio.io.DatasetReader
+    | rasterio.vrt.WarpedVRT
+    | gpd.GeoDataFrame
+    | str,
     feature_file: Path | gpd.GeoDataFrame | str,
     curve_path: Path | pd.DataFrame | str,
     maxdam_path: Path | pd.DataFrame | dict | None = None,
@@ -942,16 +885,18 @@ def VectorScanner(
     Perform vector-based direct damage assessment using hazard and exposure layers.
 
     Args:
-        hazard_file: Hazard input.
+        hazard_file: Hazard input, as for VectorExposure.
         feature_file: Exposure input.
         curve_path: Vulnerability curve(s).
         maxdam_path: Maximum damage values.
         asset_type: Infrastructure class (only for OSM).
-        multi_curves: Multiple curve sets.
+        multi_curves: Multiple curve sets, as {curve_id: DataFrame}. Each DataFrame
+            only needs columns for the object types that curve set applies to;
+            other object types get NaN in that curve set's damage column.
         object_col: Column name with object type.
         hazard_value_col: Column name in vector hazard containing intensity values.
         disable_progress: Whether to suppress progress bars.
-        gridded: Whether to process in spatial chunks.
+        gridded: Whether to process raster hazards in tiles.
         extract_strategy: exactextract strategy - "feature-sequential" or "raster-sequential".
         return_full: Whether to return all features, even those with no hazard intersection.
 
@@ -1013,21 +958,12 @@ def VectorScanner(
     elif isinstance(maxdam_path, dict):
         maxdam = maxdam_path
 
-    # remove features that are not part of this object type
-    # Only filter by asset_type when using OSM data
-    # is_osm_data = isinstance(feature_file, PurePath) and feature_file.suffix == ".pbf"
-
-    # if is_osm_data and asset_type is not None and asset_type in DICT_CIS_VULNERABILITY_FLOOD.keys():
-    #     unique_objects_in_asset_type = list(
-    #         DICT_CIS_VULNERABILITY_FLOOD[asset_type].keys()
-    #     )
-    #     features = features[features[object_col].isin(unique_objects_in_asset_type)]
-
     # connect maxdam to exposure
     if maxdam_path is None:
-        assert "maximum_damage" in features.columns, (
-            "If maximum_damage is not provided as argument, maximum damage must be provided in the exposure data."
-        )
+        if "maximum_damage" not in features.columns:
+            raise ValueError(
+                "Give the maximum damage as argument, or as a maximum_damage column in the exposure data."
+            )
     else:
         try:
             features["maximum_damage"] = features.apply(
@@ -1042,6 +978,23 @@ def VectorScanner(
             )
 
     tqdm.pandas(desc="Calculating damage", disable=disable_progress)
+
+    # Check curve coverage of the object types in the exposure
+    object_types = set(features[object_col].dropna().unique())
+    if not multi_curves:
+        missing = sorted(object_types - set(curves.columns), key=str)
+        if missing:
+            raise KeyError(
+                f"Not all object types in the exposure have a vulnerability curve: {missing}"
+            )
+    else:
+        # a curve set only needs curves for the object types it applies to
+        covered = set().union(*(set(c.columns) for c in multi_curves.values()))
+        uncovered = sorted(object_types - covered, key=str)
+        if uncovered:
+            warnings.warn(
+                f"These object types have no curve in any curve set and get NaN damage: {uncovered}"
+            )
 
     # Calculate damage
     if not multi_curves:
