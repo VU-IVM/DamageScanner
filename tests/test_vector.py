@@ -12,6 +12,7 @@ import rioxarray  # noqa: F401
 import shapely
 import xarray as xr
 
+from damagescanner.osm import read_osm_data
 from damagescanner.vector import (
     VectorExposure,
     VectorScanner,
@@ -1234,3 +1235,97 @@ def test_missing_maximum_damage_raises() -> None:
     curves = pd.DataFrame({"house": [0.0, 1.0]}, index=[0.0, 2.0])
     with pytest.raises(ValueError, match="maximum damage"):
         VectorScanner(_small_raster(), features, curves, disable_progress=True)
+
+
+def _cells_per_feature(out: gpd.GeoDataFrame) -> list[np.ndarray]:
+    """Per feature, its (value, coverage) pairs in a fixed order.
+
+    Args:
+        out: Result of the overlay.
+
+    Returns:
+        One array of shape (cells, 2) per feature, sorted by value and coverage.
+    """
+    pairs = []
+    for values, coverage in zip(out["values"], out["coverage"]):
+        cells = np.column_stack([values, coverage]) if len(values) else np.empty((0, 2))
+        pairs.append(cells[np.lexsort((cells[:, 1], cells[:, 0]))])
+    return pairs
+
+
+@pytest.mark.parametrize(
+    "grid,x0,y0,nx,ny,cells_per_tile",
+    [
+        # Kampen flood, 5 m cells: 211 = 30 x 7 + 1 and 155 = 22 x 7 + 1, so the
+        # last tile along each axis is one cell wide and one cell high
+        ("flood", 1700, 1000, 211, 155, 7),
+        # one cell per tile, in a part of Kampen with many features
+        ("flood", 1680, 1240, 41, 31, 1),
+        # Kampen windstorm, lon/lat cells of about 1.8 km: 41 and 31 cells
+        ("windstorm", None, None, 41, 31, 2),
+    ],
+)
+def test_small_tiles_give_the_same_result(
+    grid: str, x0: int | None, y0: int | None, nx: int, ny: int, cells_per_tile: int
+) -> None:
+    """The test grids give the same result per feature in any tiling.
+
+    The overlay is run without tiles, with the default tiles and with tiles of
+    a few cells, for polygons, lines and points.
+    """
+    if grid == "flood":
+        hazard = xr.open_dataset(
+            KAMPEN / "hazard" / "1in100_inundation_map.tif", engine="rasterio"
+        )["band_data"].sel(band=1)
+    else:
+        hazard = xr.open_dataset(KAMPEN / "hazard" / "windstorm.nc", engine="rasterio")
+        # window around Kampen
+        col = int(np.abs(hazard.x.values - 5.9).argmin()) - nx // 2
+        row = int(np.abs(hazard.y.values - 52.55).argmin()) - ny // 2
+        x0, y0 = col, row
+    hazard = hazard.isel(x=slice(x0, x0 + nx), y=slice(y0, y0 + ny))
+    bounds = gpd.GeoSeries([shapely.box(*hazard.rio.bounds())], crs=hazard.rio.crs)
+
+    landuse = gpd.read_file(KAMPEN / "exposure" / "landuse.gpkg")
+    roads = read_osm_data(KAMPEN / "exposure" / "kampen.osm.pbf", "roads")
+    polygons = landuse[landuse.intersects(bounds.to_crs(landuse.crs).iloc[0])]
+    lines = roads[roads.intersects(bounds.to_crs(roads.crs).iloc[0])].to_crs(
+        landuse.crs
+    )
+    points = polygons.representative_point()
+    features = gpd.GeoDataFrame(
+        geometry=pd.concat(
+            [polygons.geometry, lines.geometry, points], ignore_index=True
+        ),
+        crs=landuse.crs,
+    )
+    assert (features.geom_type == "MultiPolygon").sum() > 10
+    assert (features.geom_type == "LineString").sum() > 10
+
+    # the last tile along each axis is one cell wide and one cell high
+    assert nx % cells_per_tile in (0, 1) and ny % cells_per_tile in (0, 1)
+    assert cells_per_tile == 1 or (nx % cells_per_tile, ny % cells_per_tile) == (1, 1)
+
+    resolution = abs(hazard.rio.resolution()[0])
+    results = {
+        name: _cells_per_feature(
+            _overlay_raster_vector(
+                hazard,
+                features.copy(),
+                hazard.rio.crs,
+                disable_progress=True,
+                **kwargs,
+            )
+        )
+        for name, kwargs in {
+            "no tiles": {"gridded": False},
+            "default tiles": {"gridded": True},
+            "small tiles": {"gridded": True, "tile_size": cells_per_tile * resolution},
+        }.items()
+    }
+    reference = results.pop("no tiles")
+    assert sum(len(cells) for cells in reference) > 100
+    for name, result in results.items():
+        for feature, (expected, got) in enumerate(zip(reference, result)):
+            assert got.shape == expected.shape, (name, feature)
+            np.testing.assert_allclose(got, expected, rtol=1e-9, err_msg=name)

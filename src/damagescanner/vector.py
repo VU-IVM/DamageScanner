@@ -103,28 +103,30 @@ def _get_cell_area_m2(
 def _iter_raster_tiles(
     hazard: xr.Dataset | xr.DataArray, tile_size: float
 ) -> Iterator[xr.Dataset | xr.DataArray]:
-    """Yield tiles of about ``tile_size`` that together hold every cell once.
+    """Yield tiles of ``tile_size`` that together hold every cell once.
 
-    Tiles are cut by array index, so neighbouring tiles share no cells. Tiles
-    are at least two cells wide, because rioxarray needs two coordinates to
-    derive the resolution.
+    Tiles are cut by array index, so neighbouring tiles share no cells. The last
+    tile along an axis holds the remaining cells and can be one cell wide; its
+    resolution then comes from the transform stored on the raster.
 
     Args:
-        hazard: Hazard raster.
+        hazard: Hazard raster with a stored transform.
         tile_size: Tile edge length in the units of the hazard CRS.
 
     Yields:
         Subsets of the hazard raster, one per tile.
     """
+    res_x, res_y = hazard.rio.resolution()
+    x_dim, y_dim = hazard.rio.x_dim, hazard.rio.y_dim
 
     def index_slices(dim: str, resolution: float) -> list[slice]:
         n_cells = hazard.sizes[dim]
-        cells_per_tile = max(2, round(tile_size / abs(resolution)))
-        chunks = np.array_split(np.arange(n_cells), max(1, n_cells // cells_per_tile))
-        return [slice(chunk[0], chunk[-1] + 1) for chunk in chunks]
+        cells_per_tile = max(1, round(tile_size / abs(resolution)))
+        return [
+            slice(start, start + cells_per_tile)
+            for start in range(0, n_cells, cells_per_tile)
+        ]
 
-    res_x, res_y = hazard.rio.resolution()
-    x_dim, y_dim = hazard.rio.x_dim, hazard.rio.y_dim
     for xs in index_slices(x_dim, res_x):
         for ys in index_slices(y_dim, res_y):
             # isel drops spatial dimension names set with rio.set_spatial_dims
@@ -251,6 +253,7 @@ def _overlay_raster_vector(
     disable_progress: bool = False,
     extract_strategy: str = "raster-sequential",
     return_full: bool = True,
+    tile_size: float | None = None,
 ) -> gpd.GeoDataFrame:
     """
     Overlay raster hazard data on vector exposure features.
@@ -263,6 +266,8 @@ def _overlay_raster_vector(
         disable_progress: Disable tqdm progress bar.
         extract_strategy: exactextract strategy - "feature-sequential" or "raster-sequential".
         return_full: Whether to return all features, even those with no hazard intersection.
+        tile_size: Tile edge length in the units of the hazard CRS, when gridded.
+            Defaults to 50 km for projected and 0.5 degrees for geographic rasters.
 
     Returns:
         Exposure features with added `coverage` and `values`.
@@ -376,13 +381,10 @@ def _overlay_raster_vector(
 
     elif gridded:
         if area_and_line_objects.sum() > 0:
-            if _crs_is_meters(hazard_crs):
-                grid_cell_size = 50000  # in meters
-            else:
-                grid_cell_size = 0.5  # in degrees
-
+            if tile_size is None:
+                tile_size = 0.5 if geographic else 50_000
             collect_overlay = []
-            tiles = list(_iter_raster_tiles(hazard, grid_cell_size))
+            tiles = list(_iter_raster_tiles(hazard, tile_size))
             for subset_hazard in tqdm(
                 tiles,
                 desc="Overlay raster with vector",
