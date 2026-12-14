@@ -1148,11 +1148,12 @@
                 <code>hazard_file</code>
             </td>
             <td>
-                  <code><span title="pathlib.Path">Path</span> | <span title="xarray.Dataset">Dataset</span> | <span title="xarray.DataArray">DataArray</span> | <span title="rasterio.DatasetReader">DatasetReader</span> | <span title="geopandas.GeoDataFrame">GeoDataFrame</span></code>
+                  <code><span title="pathlib.Path">Path</span> | <span title="xarray.Dataset">Dataset</span> | <span title="xarray.DataArray">DataArray</span> | <span title="rasterio.io.DatasetReader">DatasetReader</span> | <span title="rasterio.vrt.WarpedVRT">WarpedVRT</span> | <span title="geopandas.GeoDataFrame">GeoDataFrame</span></code>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Hazard input.</p>
+                <p>Hazard input: a raster or vector file, an xarray object, an
+open rasterio dataset (also a WarpedVRT), or a GeoDataFrame.</p>
               </div>
             </td>
             <td>
@@ -1248,7 +1249,7 @@
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Whether to process in spatial chunks.</p>
+                <p>Whether to process raster hazards in tiles.</p>
               </div>
             </td>
             <td>
@@ -1371,11 +1372,11 @@
                 <code>hazard_file</code>
             </td>
             <td>
-                  <code><span title="pathlib.Path">Path</span> | <span title="xarray.Dataset">Dataset</span> | <span title="xarray.DataArray">DataArray</span> | <span title="geopandas.GeoDataFrame">GeoDataFrame</span> | <span title="str">str</span></code>
+                  <code><span title="pathlib.Path">Path</span> | <span title="xarray.Dataset">Dataset</span> | <span title="xarray.DataArray">DataArray</span> | <span title="rasterio.io.DatasetReader">DatasetReader</span> | <span title="rasterio.vrt.WarpedVRT">WarpedVRT</span> | <span title="geopandas.GeoDataFrame">GeoDataFrame</span> | <span title="str">str</span></code>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Hazard input.</p>
+                <p>Hazard input, as for VectorExposure.</p>
               </div>
             </td>
             <td>
@@ -1455,7 +1456,9 @@
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Multiple curve sets.</p>
+                <p>Multiple curve sets, as {curve_id: DataFrame}. Each DataFrame
+only needs columns for the object types that curve set applies to;
+other object types get NaN in that curve set's damage column.</p>
               </div>
             </td>
             <td>
@@ -1519,7 +1522,7 @@
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Whether to process in spatial chunks.</p>
+                <p>Whether to process raster hazards in tiles.</p>
               </div>
             </td>
             <td>
