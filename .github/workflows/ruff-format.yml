@@ -5,6 +5,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: chartboost/ruff-action@v1
-        with:
-          args: 'format --check'
+
+      - name: Set up uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      # ruff version from uv.lock, so CI and local formatting agree
+      - name: Ruff format
+        run: uv run --frozen --only-group dev ruff format --check .
