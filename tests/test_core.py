@@ -3,9 +3,11 @@
 import pathlib
 
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import pytest
 import shapely
+from pyproj import Geod
 
 from damagescanner import DamageScanner
 
@@ -541,6 +543,72 @@ class TestRiskWithoutOsmId:
             "collapse",
         ]
         assert out.loc[1, "collapse"] == pytest.approx((50 + 100) / 2 * 0.09)
+
+
+class TestKampenReference:
+    """Real-data checks on the Kampen example against independent references.
+
+    The damage totals pin the results of the example data. They have been checked
+    by hand against true footprint areas. If a change moves them by more than
+    0.01 %, the test fails; update the number only when the change is intended.
+    """
+
+    def test_flood_landuse_damage_total(self, vector_inputs: dict) -> None:
+        """Land use on the projected 1 in 100 flood map gives the known total."""
+        ds = DamageScanner(
+            hazard_data=vector_inputs["hazard"],
+            feature_data=vector_inputs["exposure"],
+            curves=vector_inputs["curves"],
+            maxdam=vector_inputs["maxdam"],
+        )
+        result = ds.calculate(object_col="landuse", disable_progress=True)
+        assert result["damage"].sum() == pytest.approx(1_165_487_934, rel=1e-4)
+
+    def test_windstorm_building_damage_total(self, netcdf_inputs: dict) -> None:
+        """OSM buildings on the lon/lat windstorm map give the known total."""
+        ds = DamageScanner(
+            hazard_data=netcdf_inputs["hazard"],
+            feature_data=netcdf_inputs["exposure"],
+            curves=netcdf_inputs["curves"],
+            maxdam=netcdf_inputs["maxdam"],
+        )
+        result = ds.calculate(asset_type="buildings", disable_progress=True)
+        assert result["damage"].sum() == pytest.approx(1_054_909_673, rel=1e-4)
+
+    def test_windstorm_roads_match_their_geodesic_length(
+        self, netcdf_inputs: dict
+    ) -> None:
+        """Every OSM road on the lon/lat windstorm map is exposed for its own length.
+
+        The roads lie at 52.5 degrees north and include closed loops such as
+        roundabouts, which the conversion before #91 measured as 0 m. Roads with a
+        part that is exactly horizontal or vertical are left out, because
+        exactextract returns no cells for those.
+        """
+        ds = DamageScanner(
+            hazard_data=netcdf_inputs["hazard"],
+            feature_data=netcdf_inputs["exposure"],
+            curves=netcdf_inputs["curves"],
+            maxdam=netcdf_inputs["maxdam"],
+        )
+        roads = ds.exposure(asset_type="roads", disable_progress=True)
+        roads = roads[roads.geom_type.isin(["LineString", "MultiLineString"])]
+        roads = roads.to_crs("EPSG:4326")
+
+        def has_flat_part(geometry: shapely.Geometry) -> bool:
+            bounds = shapely.bounds(shapely.get_parts(geometry))
+            return bool(
+                ((bounds[:, 0] == bounds[:, 2]) | (bounds[:, 1] == bounds[:, 3])).any()
+            )
+
+        roads = roads[~roads.geometry.map(has_flat_part)]
+        assert len(roads) > 2000
+        assert roads.geometry.map(lambda g: g.is_closed).sum() > 0  # roundabouts
+
+        geod = Geod(ellps="WGS84")
+        exposed = roads["coverage"].map(np.sum).to_numpy()
+        true_length = roads.geometry.map(geod.geometry_length).to_numpy()
+        np.testing.assert_allclose(exposed, true_length, rtol=1e-5)
 
 
 # class TestOSMAllAssetTypes:
