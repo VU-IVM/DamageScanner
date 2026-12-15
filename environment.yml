@@ -14,7 +14,16 @@ dependencies:
     - xlrd
     - pyproj
     - xarray
-    - rioxarray   
+    - rioxarray
+    # NetCDF support for rasterio and xarray (needed for the NetCDF example)
+    - libgdal-netcdf
+    - netcdf4
+    # to run the tests
+    - pytest
+    - pyarrow
+    # to run the example notebooks
+    - jupyterlab
+    - ipykernel
     - pip:
         - openpyxl
         - exactextract

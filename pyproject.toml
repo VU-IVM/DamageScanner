@@ -43,7 +43,9 @@ dev = [
     "ty>=0.0.17"
 ]
 tests = ["pytest>=9.0.0", "pyarrow>=22.0.0", "netcdf4>=1.7.4"]
+examples = ["ipykernel>=6.31.0", "jupyterlab>=4.4.0", "netcdf4>=1.7.4"]
 docs = [
+    "mkdocs>=1.6.1",
     "mkdocs>=1.6.1",
     "mkdocs-material>=9.7.2",
     "mkdocs-include-markdown-plugin>=7.2.1",

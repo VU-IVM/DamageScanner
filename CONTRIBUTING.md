@@ -29,14 +29,16 @@ If you have any suggestions for improvements, or questions, please also raise an
 
     ```bash
     uv sync --all-groups
-    ```
+    ````
 
-    Alternatively, using conda:
+    Alternatively, using conda. The environment holds the dependencies only, so
+    install DamageScanner itself from the clone in editable mode as well:
 
-    ```bash
+    ````bash
     conda env create -f environment.yml
     conda activate ds-test
-    ```
+    pip install -e .
+    ````
 
 3. Checkout a new branch for your changes from the main branch:
 

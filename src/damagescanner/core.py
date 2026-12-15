@@ -3,6 +3,7 @@
 Copyright (C) 2019-2026 Elco Koks & Jens de Bruijn. Released under the GNU General Public License v3.0.
 """
 
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -373,7 +374,8 @@ class DamageScanner(object):
         Supports both single and multi-curve inputs for infrastructure types.
 
         Args:
-            hazard_dict: Dictionary mapping return periods to hazard raster paths.
+            hazard_dict: Dictionary mapping return periods (in years) to hazard
+                raster paths, in any order. At least two return periods are needed.
             output_path: Path to save the risk assessment results. The file format
                 is determined by the file extension (e.g., '.csv', '.parquet'). If None, the data is not saved.
             object_col: Column name containing object/landuse types.
@@ -392,12 +394,28 @@ class DamageScanner(object):
 
         Returns:
             A GeoDataFrame with risk values for each asset, or None if no results.
+
+        Raises:
+            ValueError: If fewer than two return periods are given, or a return
+                period is not positive.
         """
-        RP_list = list(hazard_dict.keys())
+        if len(hazard_dict) < 2:
+            raise ValueError(
+                "Risk needs hazard maps for at least two return periods, "
+                f"got {list(hazard_dict)}."
+            )
+        if any(rp <= 0 for rp in hazard_dict):
+            raise ValueError(
+                f"Return periods must be positive numbers of years, got {list(hazard_dict)}."
+            )
+        # integrate over exceedance probability in order, whatever the input order
+        RP_list = sorted(hazard_dict)
 
         risk = {}
         for key, hazard_map in tqdm(
-            hazard_dict.items(), total=len(hazard_dict), desc="Risk Calculation"
+            [(rp, hazard_dict[rp]) for rp in RP_list],
+            total=len(RP_list),
+            desc="Risk Calculation",
         ):
             res = DamageScanner(
                 hazard_map, self.feature_data, self.curves, self.maxdam
@@ -443,10 +461,12 @@ class DamageScanner(object):
                 columns=["tot_risk"],
             )
 
-            # save output when tot_risk returns negative values
             if risk.tot_risk.min() < 0:
-                df_risk.to_csv("df_risk.csv")
-                risk.to_csv("risk.csv")
+                warnings.warn(
+                    "Some features have a negative risk: their damage decreases "
+                    "for rarer events. Check that each return period has the "
+                    "right hazard map."
+                )
 
             # Save the risk to the largest RP
             largest_rp.columns = largest_rp.columns.get_level_values(1)
@@ -487,10 +507,12 @@ class DamageScanner(object):
                     lambda x: np.trapezoid(y=x[RP_list][::-1], x=RPS[::-1]), axis=1
                 ).values
 
-                # save output when tot_risk returns negative values
-                if any(subrisk.min() < 0):
-                    df_risk.to_csv("df_risk.csv")
-                    subrisk.to_csv("risk.csv")
+                if (collect_risks[curve] < 0).any():
+                    warnings.warn(
+                        f"Some features have a negative risk for curve set {curve}: "
+                        "their damage decreases for rarer events. Check that each "
+                        "return period has the right hazard map."
+                    )
 
             all_risks = pd.DataFrame.from_dict(collect_risks)
 
