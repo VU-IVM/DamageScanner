@@ -97,7 +97,7 @@ When running `DamageScanner`, there are two potential issues to consider. The fi
 
 # Research impact statement
 
-`DamageScanner` has demonstrated significant research impact and grown both its user base and contributor community since its initial release in 2019. It has been the basis of several academic papers (e.g., @Koksetal2019; @VanOosterhout2023; @Ye2024) and European and international research projects (e.g., Horizon Europe MIRACA [@MIRACA2023] and Ticca4Danu [@TiCCA4Danu2025]).  
+`DamageScanner` has demonstrated significant research impact and grown both its user base and contributor community since its initial release in 2019. It has been the basis of several academic papers (e.g., @Koksetal2019; @VanOosterhout2023; @Ye2024) and European and international research projects (e.g., Horizon Europe MIRACA [@MIRACA2023] and Ticca4Danu [@TiCCA4Danu2025]). Moreover, it is integrated into multiple university courses, at undergraduate (e.g., BSc Earth, Economics & Sustainability) and graduate level (e.g., MSc Hydrology & MSc UNIGIS), to teach students the basics of performing natural hazard risk assessments.
 
 # AI usage disclosure
 Generative AI tools were used to support the development of the test environment for `DamageScanner` (in addition to manual tests), the docstrings throughout the package (which were manually checked), and the preliminary versions of Figure 1. 
