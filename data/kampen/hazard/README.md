@@ -28,7 +28,7 @@ water depth in whole metres (`int8`).
 
 The four synthetic maps were made with:
 
-````python
+```python
 import numpy as np
 import rasterio
 
@@ -41,7 +41,7 @@ for return_period, shift in {10: -2, 50: -1, 500: 1, 1000: 2}.items():
         dst.write(shifted.astype(np.int8), 1)
         dst.update_tags(**tags)
         dst.update_tags(1, **band_tags)
-````
+```
 
 ## Other files
 

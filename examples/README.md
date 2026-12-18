@@ -26,26 +26,26 @@ repository and open them from this `examples` folder.
 
 ### With uv
 
-````bash
+```bash
 git clone https://github.com/VU-IVM/DamageScanner.git
 cd DamageScanner
 uv sync --group examples
 uv run --group examples jupyter lab examples
-````
+```
 
 The `examples` dependency group adds JupyterLab, the Jupyter kernel and NetCDF
 support to DamageScanner and its dependencies.
 
 ### With conda
 
-````bash
+```bash
 git clone https://github.com/VU-IVM/DamageScanner.git
 cd DamageScanner
 conda env create -f environment.yml
 conda activate ds-test
 pip install -e .
 jupyter lab examples
-````
+```
 
 `environment.yml` includes JupyterLab, the Jupyter kernel and `libgdal-netcdf`,
 which GDAL needs to read the NetCDF file in notebook 04.
@@ -60,9 +60,9 @@ environment as the kernel: `.venv` for uv, `ds-test` for conda.
 To run all notebooks and save their outputs, for example to check them after a
 change to the code:
 
-````bash
+```bash
 cd examples
 uv run --group examples jupyter nbconvert --to notebook --execute --inplace *.ipynb
-````
+```
 
 This takes a few minutes; notebook 03 reads all roads of Jamaica.

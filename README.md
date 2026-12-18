@@ -63,16 +63,16 @@ conda activate ds-test
 
 # Install DamageScanner itself from the clone, in editable mode
 pip install -e .
-````
+```
 
 The environment installs the dependencies only; `pip install -e .` adds DamageScanner itself, so your changes to the code are used directly.
 
 ### Running the tests
 
-````bash
+```bash
 uv run pytest          # with uv
 pytest                 # in the activated conda environment
-````
+```
 
 ### Running the example notebooks
 
