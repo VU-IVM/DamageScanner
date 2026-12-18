@@ -221,6 +221,92 @@ class TestRiskCalculation:
         assert "object_type" not in result.columns
         assert "landuse" in result.columns
 
+    @staticmethod
+    def _plant_on_uniform_flood(depths: dict) -> tuple[DamageScanner, dict]:
+        """A 200 x 200 m plant on uniform floods, with one depth per return period.
+
+        Args:
+            depths: Water depth in m per return period.
+
+        Returns:
+            A DamageScanner for the plant and the hazard rasters per return period.
+        """
+        import numpy as np
+        import rioxarray  # noqa: F401
+        import xarray as xr
+
+        res, n, x0, y0 = 100.0, 50, 500_000.0, 5_600_000.0
+
+        def flood(depth: float) -> xr.DataArray:
+            return xr.DataArray(
+                np.full((n, n), depth, dtype="float32"),
+                coords={
+                    "y": (y0 + res / 2 + np.arange(n) * res)[::-1],
+                    "x": x0 + res / 2 + np.arange(n) * res,
+                },
+                dims=("y", "x"),
+            ).rio.write_crs("EPSG:32632")
+
+        hazards = {rp: flood(depth) for rp, depth in depths.items()}
+        features = gpd.GeoDataFrame(
+            {"osm_id": [1], "object_type": ["plant"]},
+            geometry=[shapely.box(x0 + 1000, y0 + 1000, x0 + 1200, y0 + 1200)],
+            crs="EPSG:32632",
+        )
+        curves = pd.DataFrame({"plant": [0, 0.2, 0.4, 0.6]}, index=[0, 1, 2, 3])
+        maxdam = pd.DataFrame({"object_type": ["plant"], "damage": [1000]})
+        first = next(iter(hazards.values()))
+        return DamageScanner(first, features, curves, maxdam), hazards
+
+    @pytest.mark.parametrize(
+        "order", [[10, 100, 1000], [1000, 100, 10], [100, 10, 1000]]
+    )
+    def test_risk_does_not_depend_on_return_period_order(self, order: list) -> None:
+        """The order of the hazard maps does not change the risk.
+
+        Reversed or shuffled return periods gave a negative or too low risk.
+        """
+        depths = {10: 0.5, 100: 1.5, 1000: 2.5}
+        ds, hazards = self._plant_on_uniform_flood(depths)
+        risk = ds.risk({rp: hazards[rp] for rp in order})
+
+        # damage 0.1, 0.3 and 0.5 x 40,000 m2 x 1000, integrated over the
+        # exceedance probabilities 0.001, 0.01 and 0.1 with the trapezoid rule
+        damage = [0.5 * 4e7, 0.3 * 4e7, 0.1 * 4e7]
+        expected = (damage[0] + damage[1]) / 2 * 0.009 + (
+            damage[1] + damage[2]
+        ) / 2 * 0.09
+        assert risk["risk"].iloc[0] == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        "depths", [{100: 1.0}, {0: 1.0, 100: 2.0}, {"10": 1.0, 100: 2.0}]
+    )
+    def test_risk_needs_two_positive_return_periods(self, depths: dict) -> None:
+        """Risk needs at least two hazard maps, with positive return periods."""
+        ds, hazards = self._plant_on_uniform_flood(depths)
+        with pytest.raises(ValueError, match="(?i)return period"):
+            ds.risk(hazards)
+
+    def test_kampen_damage_increases_with_return_period(
+        self, vector_inputs: dict, hazard_dict: dict
+    ) -> None:
+        """The example flood maps give more damage for rarer events.
+
+        The repository once held five identical copies of one map, which made
+        the risk example meaningless without any test failing.
+        """
+        damage = []
+        for return_period in sorted(hazard_dict):
+            ds = DamageScanner(
+                hazard_data=hazard_dict[return_period],
+                feature_data=vector_inputs["exposure"],
+                curves=vector_inputs["curves"],
+                maxdam=vector_inputs["maxdam"],
+            )
+            result = ds.calculate(object_col="landuse", disable_progress=True)
+            damage.append(result["damage"].sum())
+        assert all(a < b for a, b in zip(damage, damage[1:]))
+
 
 class TestOSMExposure:
     """Tests for OSM-based exposure analysis."""
@@ -543,6 +629,49 @@ class TestRiskWithoutOsmId:
             "collapse",
         ]
         assert out.loc[1, "collapse"] == pytest.approx((50 + 100) / 2 * 0.09)
+
+
+class TestExampleNotebookTotals:
+    """The results of the risk example, as listed in examples/README.md.
+
+    The 1 in 100 damage is also the total of the raster example (notebook 01),
+    which uses the same inputs. If a change moves these numbers, update the
+    README table and the saved notebook outputs together with the test.
+    """
+
+    def test_raster_damage_per_return_period(
+        self, raster_inputs: dict, hazard_dict: dict
+    ) -> None:
+        """The land use map gives the listed damage for each return period."""
+        expected = {
+            10: 635_127_399,
+            50: 1_197_714_071,
+            100: 2_235_699_598,
+            500: 2_754_038_624,
+            1000: 3_112_913_712,
+        }
+        for return_period, total in expected.items():
+            ds = DamageScanner(
+                hazard_data=hazard_dict[return_period],
+                feature_data=raster_inputs["exposure"],
+                curves=raster_inputs["curves"],
+                maxdam=raster_inputs["maxdam"],
+            )
+            damage = ds.calculate(disable_progress=True)[0]["damage"].sum()
+            assert damage == pytest.approx(total, rel=1e-4), return_period
+
+    def test_raster_expected_annual_damage(
+        self, raster_inputs: dict, hazard_dict: dict
+    ) -> None:
+        """The five return periods give the listed expected annual damage."""
+        ds = DamageScanner(
+            hazard_data=hazard_dict[100],
+            feature_data=raster_inputs["exposure"],
+            curves=raster_inputs["curves"],
+            maxdam=raster_inputs["maxdam"],
+        )
+        risk = ds.risk(hazard_dict)
+        assert risk["risk"].sum() == pytest.approx(113_373_156, rel=1e-4)
 
 
 class TestKampenReference:

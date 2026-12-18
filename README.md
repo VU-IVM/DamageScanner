@@ -50,13 +50,33 @@ uv sync --all-groups
 If you prefer [Miniconda](https://docs.conda.io/en/latest/miniconda.html), use the provided `environment.yml` file:
 
 ```bash
+# Clone the repository
+git clone https://github.com/VU-IVM/DamageScanner.git
+cd DamageScanner
+
 # Add conda-forge channel for extra packages
 conda config --add channels conda-forge
 
 # Create environment and activate
 conda env create -f environment.yml
 conda activate ds-test
+
+# Install DamageScanner itself from the clone, in editable mode
+pip install -e .
 ```
+
+The environment installs the dependencies only; `pip install -e .` adds DamageScanner itself, so your changes to the code are used directly.
+
+### Running the tests
+
+```bash
+uv run pytest          # with uv
+pytest                 # in the activated conda environment
+```
+
+### Running the example notebooks
+
+See [examples/README.md](examples/README.md).
 
 ## Documentation
 Please refer to the [documentation](https://vu-ivm.github.io/DamageScanner/) of this project for the full documentation of all functions. 
