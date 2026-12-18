@@ -278,7 +278,9 @@ class TestRiskCalculation:
         ) / 2 * 0.09
         assert risk["risk"].iloc[0] == pytest.approx(expected)
 
-    @pytest.mark.parametrize("depths", [{100: 1.0}, {0: 1.0, 100: 2.0}])
+    @pytest.mark.parametrize(
+        "depths", [{100: 1.0}, {0: 1.0, 100: 2.0}, {"10": 1.0, 100: 2.0}]
+    )
     def test_risk_needs_two_positive_return_periods(self, depths: dict) -> None:
         """Risk needs at least two hazard maps, with positive return periods."""
         ds, hazards = self._plant_on_uniform_flood(depths)
@@ -627,6 +629,49 @@ class TestRiskWithoutOsmId:
             "collapse",
         ]
         assert out.loc[1, "collapse"] == pytest.approx((50 + 100) / 2 * 0.09)
+
+
+class TestExampleNotebookTotals:
+    """The results of the risk example, as listed in examples/README.md.
+
+    The 1 in 100 damage is also the total of the raster example (notebook 01),
+    which uses the same inputs. If a change moves these numbers, update the
+    README table and the saved notebook outputs together with the test.
+    """
+
+    def test_raster_damage_per_return_period(
+        self, raster_inputs: dict, hazard_dict: dict
+    ) -> None:
+        """The land use map gives the listed damage for each return period."""
+        expected = {
+            10: 635_127_399,
+            50: 1_197_714_071,
+            100: 2_235_699_598,
+            500: 2_754_038_624,
+            1000: 3_112_913_712,
+        }
+        for return_period, total in expected.items():
+            ds = DamageScanner(
+                hazard_data=hazard_dict[return_period],
+                feature_data=raster_inputs["exposure"],
+                curves=raster_inputs["curves"],
+                maxdam=raster_inputs["maxdam"],
+            )
+            damage = ds.calculate(disable_progress=True)[0]["damage"].sum()
+            assert damage == pytest.approx(total, rel=1e-4), return_period
+
+    def test_raster_expected_annual_damage(
+        self, raster_inputs: dict, hazard_dict: dict
+    ) -> None:
+        """The five return periods give the listed expected annual damage."""
+        ds = DamageScanner(
+            hazard_data=hazard_dict[100],
+            feature_data=raster_inputs["exposure"],
+            curves=raster_inputs["curves"],
+            maxdam=raster_inputs["maxdam"],
+        )
+        risk = ds.risk(hazard_dict)
+        assert risk["risk"].sum() == pytest.approx(113_373_156, rel=1e-4)
 
 
 class TestKampenReference:
