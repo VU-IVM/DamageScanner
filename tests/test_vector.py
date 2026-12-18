@@ -1557,3 +1557,117 @@ def test_small_tiles_give_the_same_result(
         for feature, (expected, got) in enumerate(zip(reference, result)):
             assert got.shape == expected.shape, (name, feature)
             np.testing.assert_allclose(got, expected, rtol=1e-9, err_msg=name)
+
+
+def _lonlat_raster(
+    lon0: float, lat0: float, n: int, res: float = 1 / 120, crs: str = "EPSG:4326"
+) -> xr.DataArray:
+    """A raster of ones with square cells of ``res`` degrees.
+
+    Args:
+        lon0: Western edge.
+        lat0: Southern edge.
+        n: Number of cells along each axis.
+        res: Cell size in degrees.
+        crs: CRS to write.
+
+    Returns:
+        The raster.
+    """
+    return xr.DataArray(
+        np.ones((n, n), dtype="float32"),
+        coords={
+            "y": lat0 + n * res - res / 2 - np.arange(n) * res,
+            "x": lon0 + res / 2 + np.arange(n) * res,
+        },
+        dims=("y", "x"),
+    ).rio.write_crs(crs)
+
+
+@pytest.mark.parametrize("gridded", [True, False])
+@pytest.mark.parametrize("lat0", [-60.0, 52.5])
+def test_bending_lines_match_their_geodesic_length(gridded: bool, lat0: float) -> None:
+    """Lines that change direction are exposed for their geodesic length.
+
+    Converting each cell with the direction of the first segment made an L-shaped
+    line 38 % too long or 17 % too short at 52.5 degrees north, and a
+    MultiLineString was converted with its first part only.
+    """
+    a = lat0 + 0.21
+    lines = [
+        shapely.LineString([(10.2, a), (10.2 + 1e-6, a + 1), (11.8, a + 1.001)]),
+        shapely.LineString([(10.2, a), (11.8, a + 1e-6), (11.8 + 1e-6, a + 1)]),
+        shapely.LineString(
+            [(10.2 + 0.1 * i, a + 0.5 + 0.4 * np.sin(i / 2)) for i in range(17)]
+        ),
+        shapely.MultiLineString(
+            [[(10.2, a), (10.25, a + 0.4)], [(10.6, a + 1.0), (11.8, a + 1.3)]]
+        ),
+    ]
+    features = gpd.GeoDataFrame(geometry=lines, crs="EPSG:4326")
+    out = _overlay_raster_vector(
+        _lonlat_raster(10.0, lat0, 240),
+        features,
+        pyproj.CRS(4326),
+        gridded=gridded,
+        disable_progress=True,
+    )
+    geod = pyproj.Geod(ellps="WGS84")
+    exposed = out["coverage"].apply(np.sum).to_numpy()
+    expected = [geod.geometry_length(line) for line in lines]
+    np.testing.assert_allclose(exposed, expected, rtol=1e-3)
+
+
+def test_line_length_per_cell_is_geodesic() -> None:
+    """Each cell gets the length of the line inside it, not an average.
+
+    An east-west stretch of a line that starts going north gets the geodesic
+    width of one cell in each cell it crosses.
+    """
+    res, lat0 = 1 / 120, 52.5
+    y = lat0 + 0.5 + res / 3  # inside a row of cells, not on a border
+    line = shapely.LineString([(10.2, lat0 + 0.1), (10.2 + 1e-6, y), (11.0, y + 1e-6)])
+    out = _overlay_raster_vector(
+        _lonlat_raster(10.0, lat0, 120),
+        gpd.GeoDataFrame(geometry=[line], crs="EPSG:4326"),
+        pyproj.CRS(4326),
+        disable_progress=True,
+    )
+    cell_width = pyproj.Geod(ellps="WGS84").line_length([10.0, 10.0 + res], [y, y])
+    lengths = np.asarray(out["coverage"].iloc[0])
+    east_west = lengths[np.isclose(lengths, cell_width, rtol=0.01)]
+    assert len(east_west) >= 90  # 0.8 degrees of 1/120 degree cells
+    np.testing.assert_allclose(east_west, cell_width, rtol=1e-3)
+
+
+def test_line_along_cell_border_is_counted_once() -> None:
+    """A line on the border between two cells is exposed for its length once."""
+    res, lat0 = 1 / 120, 52.5
+    x = 10.0 + 60 * res  # a cell border
+    line = shapely.LineString([(x, lat0 + 0.1), (x + 1e-9, lat0 + 0.8)])
+    out = _overlay_raster_vector(
+        _lonlat_raster(10.0, lat0, 120),
+        gpd.GeoDataFrame(geometry=[line], crs="EPSG:4326"),
+        pyproj.CRS(4326),
+        disable_progress=True,
+    )
+    expected = pyproj.Geod(ellps="WGS84").geometry_length(line)
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(expected, rel=1e-4)
+
+
+def test_lines_on_rotated_pole_grid_are_measured_in_real_lonlat() -> None:
+    """On a rotated pole grid, line lengths are measured in real lon/lat."""
+    rotated = pyproj.CRS.from_proj4(
+        "+proj=ob_tran +o_proj=longlat +o_lon_p=0 +o_lat_p=39.25 +lon_0=18 "
+        "+datum=WGS84 +no_defs"
+    )
+    line = shapely.LineString([(5.6, 52.3), (5.6, 52.8), (6.4, 52.8)])
+    centre = gpd.GeoSeries([line], crs="EPSG:4326").to_crs(rotated).iloc[0].centroid
+    hazard = _lonlat_raster(centre.x - 3, centre.y - 3, 55, res=0.11, crs=rotated)
+    out, _, _, _ = VectorExposure(
+        hazard,
+        gpd.GeoDataFrame(geometry=[line], crs="EPSG:4326"),
+        disable_progress=True,
+    )
+    expected = pyproj.Geod(ellps="WGS84").geometry_length(line)
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(expected, rel=1e-3)
