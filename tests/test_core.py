@@ -581,9 +581,9 @@ class TestKampenReference:
         """Every OSM road on the lon/lat windstorm map is exposed for its own length.
 
         The roads lie at 52.5 degrees north and include closed loops such as
-        roundabouts, which the conversion before #91 measured as 0 m. Roads with a
-        part that is exactly horizontal or vertical are left out, because
-        exactextract returns no cells for those.
+        roundabouts, which must not come out as 0 m. Roads with a part that is
+        exactly horizontal or vertical are left out, because exactextract returns
+        no cells for those.
         """
         ds = DamageScanner(
             hazard_data=netcdf_inputs["hazard"],

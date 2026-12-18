@@ -1587,7 +1587,7 @@ def _lonlat_raster(
 @pytest.mark.parametrize("gridded", [True, False])
 @pytest.mark.parametrize("lat0", [-60.0, 52.5])
 def test_bending_lines_match_their_geodesic_length(gridded: bool, lat0: float) -> None:
-    """Lines that change direction are exposed for their geodesic length (#91).
+    """Lines that change direction are exposed for their geodesic length.
 
     Converting each cell with the direction of the first segment made an L-shaped
     line 38 % too long or 17 % too short at 52.5 degrees north, and a
