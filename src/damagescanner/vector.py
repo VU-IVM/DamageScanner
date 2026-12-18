@@ -294,10 +294,10 @@ def _extract(
     """
     Extract the cells covered by each feature with exactextract.
 
-    On geographic rasters the coverage of polygons is the covered area in m²
-    (spherical cell area) and the coverage of lines the length in metres in each
-    cell. On projected rasters, coverage is a fraction of a cell for polygons and
-    a length in CRS units for lines.
+    The coverage of polygons is the covered area in m² in each cell: spherical
+    cell areas on geographic rasters, and areas in the projected CRS converted to
+    m² on projected rasters. The coverage of lines is the length in each cell, in
+    metres on geographic rasters and in CRS units on projected rasters.
 
     Args:
         hazard: Hazard raster.
@@ -308,19 +308,26 @@ def _extract(
     Returns:
         DataFrame with `coverage` and `values` lists, indexed like `features`.
     """
-    ops = ["coverage", "values"]
     is_line = features.geom_type.isin(["LineString", "MultiLineString"])
-    if geographic:
-        ops.append("area_m2=coverage(coverage_weight=area_spherical_m2)")
-        if is_line.any():
-            ops += ["center_x", "center_y"]
+    is_polygon = features.geom_type.isin(["Polygon", "MultiPolygon"])
+    area_weight = "area_spherical_m2" if geographic else "area_cartesian"
+    ops = ["coverage", "values", f"area=coverage(coverage_weight={area_weight})"]
+    if geographic and is_line.any():
+        ops += ["center_x", "center_y"]
     result = exact_extract(
         hazard, features[["geometry"]], ops, output="pandas", strategy=strategy
     )
     result.index = features.index
+
+    # covered area of polygons in m², taken from the grid that is overlaid
+    area = result.loc[is_polygon, "area"]
+    if not geographic:
+        m2_per_unit = _metres_per_unit(hazard.rio.crs) ** 2
+        area = area.map(lambda cell_areas: cell_areas * m2_per_unit)
+    result.loc[is_polygon, "coverage"] = area
+    result = result.drop(columns="area")
+
     if geographic:
-        is_polygon = features.geom_type.isin(["Polygon", "MultiPolygon"])
-        result.loc[is_polygon, "coverage"] = result.loc[is_polygon, "area_m2"]
         if is_line.any():
             lines = result.loc[is_line]
             result.loc[is_line, "coverage"] = pd.Series(
@@ -335,7 +342,6 @@ def _extract(
                 index=lines.index,
             )
             result = result.drop(columns=["center_x", "center_y"])
-        result = result.drop(columns="area_m2")
     return result.map(np.ndarray.tolist)
 
 
@@ -657,7 +663,6 @@ def _estimate_damage(
     features: gpd.GeoDataFrame,
     curves: pd.DataFrame,
     object_col: str,
-    cell_area_m2: float,
 ) -> gpd.GeoDataFrame:
     """
     Estimate total damage per asset using vulnerability curves.
@@ -666,7 +671,6 @@ def _estimate_damage(
         features: Exposure with hazard info.
         curves: Vulnerability curve per asset type.
         object_col: Name of the object type column.
-        cell_area_m2: Area per grid cell in m² (for polygons).
 
     Features whose object type has no curve in ``curves`` get NaN damage,
     not 0, which is the damage of an asset that is exposed but undamaged.
@@ -678,9 +682,7 @@ def _estimate_damage(
     damage = pd.Series(np.nan, index=features.index, dtype=float)
     if applicable.any():
         damage[applicable] = features[applicable].progress_apply(
-            lambda _object: _get_damage_per_object(
-                _object, curves, object_col, cell_area_m2
-            ),
+            lambda _object: _get_damage_per_object(_object, curves, object_col),
             axis=1,
         )
     features["damage"] = damage
@@ -689,7 +691,7 @@ def _estimate_damage(
 
 
 def _get_damage_per_object(
-    asset: pd.Series, curves: pd.DataFrame, object_col: str, cell_area_m2: float
+    asset: pd.Series, curves: pd.DataFrame, object_col: str
 ) -> float:
     """
     Compute damage for a single asset using interpolated vulnerability.
@@ -698,7 +700,6 @@ def _get_damage_per_object(
         asset: Single feature with geometry, values, object_type.
         curves: Vulnerability curves.
         object_col: Name of the object type column in asset and curves.
-        cell_area_m2: Cell area in square meters.
 
     Returns:
         Estimated damage value.
@@ -707,7 +708,7 @@ def _get_damage_per_object(
         ValueError: If geometry type is unsupported or if object type is not in curves.
     """
     if asset.geometry.geom_type in ("Polygon", "MultiPolygon"):
-        coverage = np.array(asset["coverage"]) * cell_area_m2
+        coverage = np.array(asset["coverage"])  # m² per cell
     elif asset.geometry.geom_type in ("LineString", "MultiLineString"):
         coverage = asset["coverage"]
     elif asset.geometry.geom_type in ("Point"):
@@ -847,7 +848,8 @@ def VectorExposure(
         return_full: Whether to return all features, even those with no hazard intersection.
 
     Returns:
-        tuple: (features, object_col, hazard_crs, cell_area_m2)
+        tuple: (features, object_col, hazard_crs). The `coverage` of polygons
+            is in m², of lines in metres, and 1 for points.
 
     Raises:
         ValueError: If input files are not in expected formats or if geometry types are unsupported.
@@ -881,8 +883,7 @@ def VectorExposure(
 
     if len(features) == 0:
         hazard_crs = None
-        cell_area_m2 = None
-        return features, object_col, hazard_crs, cell_area_m2
+        return features, object_col, hazard_crs
 
     # load hazard data
     if isinstance(hazard_file, PurePath):
@@ -910,16 +911,7 @@ def VectorExposure(
             f"Hazard should be a raster or GeoDataFrame object, {type(hazard_file)} given"
         )
 
-    if isinstance(hazard, gpd.GeoDataFrame):
-        hazard_crs = hazard.crs
-        cell_area_m2: float = 1  # vector hazard coverage is already in m² or m
-    else:
-        hazard_crs = hazard.rio.crs
-        if _is_geographic(hazard_crs):
-            cell_area_m2 = 1  # polygon coverage is already in m²
-        else:
-            res_x, res_y = hazard.rio.resolution()
-            cell_area_m2 = abs(res_x * res_y) * _metres_per_unit(hazard_crs) ** 2
+    hazard_crs = hazard.crs if isinstance(hazard, gpd.GeoDataFrame) else hazard.rio.crs
 
     # Run exposure overlay
     if isinstance(hazard, (xr.Dataset, xr.DataArray)):
@@ -942,7 +934,7 @@ def VectorExposure(
             return_full=return_full,
         )
 
-    return features, object_col, hazard_crs, cell_area_m2
+    return features, object_col, hazard_crs
 
 
 def VectorScanner(
@@ -1002,7 +994,7 @@ def VectorScanner(
 
     # Load hazard and exposure data, and perform the overlay
     features: gpd.GeoDataFrame
-    features, object_col, hazard_crs, cell_area_m2 = VectorExposure(
+    features, object_col, hazard_crs = VectorExposure(
         hazard_file=hazard_file,
         feature_file=feature_file,
         asset_type=asset_type,
@@ -1082,15 +1074,13 @@ def VectorScanner(
 
     # Calculate damage
     if not multi_curves:
-        features: gpd.GeoDataFrame = _estimate_damage(
-            features, curves, object_col, cell_area_m2
-        )
+        features: gpd.GeoDataFrame = _estimate_damage(features, curves, object_col)
     else:
         collect_sub_outcomes = []
         for curve_id in multi_curves:
             curves = multi_curves[curve_id]
             collect_sub_outcomes.append(
-                _estimate_damage(features, curves, object_col, cell_area_m2)["damage"]
+                _estimate_damage(features, curves, object_col)["damage"]
             )
 
         all_curve_damages = pd.concat(collect_sub_outcomes, axis=1)

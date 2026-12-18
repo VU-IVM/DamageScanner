@@ -116,12 +116,11 @@ class TestVectorExposure:
         )
 
         assert isinstance(result, tuple)
-        assert len(result) == 4
-        features, object_col, hazard_crs, cell_area_m2 = result
+        assert len(result) == 3
 
     def test_vector_exposure_returns_geodataframe(self, vector_files: dict) -> None:
         """Test that features are returned as GeoDataFrame."""
-        features, _, _, _ = VectorExposure(
+        features, _, _ = VectorExposure(
             hazard_file=vector_files["hazard"],
             feature_file=vector_files["exposure"],
         )
@@ -130,7 +129,7 @@ class TestVectorExposure:
 
     def test_vector_exposure_adds_coverage_and_values(self, vector_files: dict) -> None:
         """Test that coverage and values columns are added."""
-        features, _, _, _ = VectorExposure(
+        features, _, _ = VectorExposure(
             hazard_file=vector_files["hazard"],
             feature_file=vector_files["exposure"],
         )
@@ -139,14 +138,16 @@ class TestVectorExposure:
             assert "coverage" in features.columns
             assert "values" in features.columns
 
-    def test_vector_exposure_cell_area_positive(self, vector_files: dict) -> None:
-        """Test that cell area is positive."""
-        _, _, _, cell_area_m2 = VectorExposure(
+    def test_vector_exposure_polygon_coverage_in_m2(self, vector_files: dict) -> None:
+        """Polygon coverage is the exposed area in m², at most the polygon's area."""
+        features, _, _ = VectorExposure(
             hazard_file=vector_files["hazard"],
             feature_file=vector_files["exposure"],
+            disable_progress=True,
         )
-        assert cell_area_m2 is not None
-        assert cell_area_m2 > 0
+        exposed = features["coverage"].map(np.sum)
+        assert (exposed > 0).sum() > 100
+        assert (exposed <= features.geometry.area * (1 + 1e-6)).all()
 
 
 class TestVectorScanner:
@@ -481,7 +482,7 @@ class TestVectorVectorOverlay:
         self, vector_hazard_files: dict
     ) -> None:
         """Test VectorExposure with vector hazard input."""
-        features, object_col, hazard_crs, cell_area_m2 = VectorExposure(
+        features, object_col, hazard_crs = VectorExposure(
             hazard_file=vector_hazard_files["hazard"],
             feature_file=vector_hazard_files["exposure"],
             object_col="landuse",
@@ -489,7 +490,6 @@ class TestVectorVectorOverlay:
         )
 
         assert isinstance(features, gpd.GeoDataFrame)
-        assert cell_area_m2 == 1  # Vector hazards use coverage in meters directly
         print(f"\nExposed features: {len(features)}")
 
     def test_vector_scanner_with_vector_hazard(self, vector_hazard_files: dict) -> None:
@@ -620,7 +620,7 @@ class TestExposedAreaInvariant:
             hazard, feats, pyproj.CRS(3035), gridded=gridded, disable_progress=True
         )
         for cov, poly in zip(out["coverage"], polys):
-            assert np.sum(cov) * res * res / poly.area == pytest.approx(1, abs=0.002)
+            assert np.sum(cov) / poly.area == pytest.approx(1, abs=0.002)
 
     @pytest.mark.parametrize("lat0", [-60, -40, 0, 40, 60])
     def test_geographic_polygon_area_in_m2(self, lat0: float) -> None:
@@ -783,7 +783,7 @@ def test_overlay_after_sortby_on_file_raster(tmp_path: Path, gridded: bool) -> N
     out = _overlay_raster_vector(
         hazard, features, pyproj.CRS(3035), gridded=gridded, disable_progress=True
     )
-    assert np.sum(out["coverage"].iloc[0]) * res * res == pytest.approx(polygon.area)
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(polygon.area)
     assert list(out["values"].iloc[1]) == [1.0]
 
 
@@ -1016,6 +1016,40 @@ def test_one_row_raster_without_transform_raises(gridded: bool) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "regrid",
+    [
+        lambda h: h.coarsen(x=2, y=2).mean(),
+        lambda h: h.isel(x=slice(None, None, 2), y=slice(None, None, 2)),
+    ],
+    ids=["coarsened", "every-second-cell"],
+)
+def test_grid_changed_after_reading(tmp_path: Path, regrid: callable) -> None:
+    """A raster regridded after reading is measured on its new grid, not the file's.
+
+    The transform stored from the file still has 100 m cells, while the raster has
+    200 m cells.
+    """
+    _small_raster("EPSG:28992").rio.to_raster(tmp_path / "hazard.tif")
+    hazard = regrid(
+        xr.open_dataset(tmp_path / "hazard.tif", engine="rasterio")["band_data"].sel(
+            band=1
+        )
+    )
+    polygon = shapely.box(1010, 1010, 2990, 2990)
+    features = gpd.GeoDataFrame(
+        {"object_type": ["house"]}, geometry=[polygon], crs="EPSG:28992"
+    )
+    out = VectorExposure(hazard, features, disable_progress=True)[0]
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(polygon.area)
+
+    curves = pd.DataFrame({"house": [1.0, 1.0]}, index=[0.0, 10.0])
+    damage = VectorScanner(
+        hazard, features, curves, maxdam_path={"house": 2.0}, disable_progress=True
+    )["damage"].iloc[0]
+    assert damage == pytest.approx(2.0 * polygon.area)
+
+
 @pytest.mark.parametrize("gridded", [True, False])
 def test_one_row_raster_from_file(tmp_path: Path, gridded: bool) -> None:
     """A one-row raster read from file uses the transform stored in the file."""
@@ -1028,12 +1062,10 @@ def test_one_row_raster_from_file(tmp_path: Path, gridded: bool) -> None:
     )
     with rasterio.open(tmp_path / "hazard.tif") as src:
         for hazard in [tmp_path / "hazard.tif", src]:
-            out, _, _, cell_area_m2 = VectorExposure(
+            out, _, _ = VectorExposure(
                 hazard, features, gridded=gridded, disable_progress=True
             )
-            assert cell_area_m2 == pytest.approx(100 * 100)
-            area = np.sum(out["coverage"].iloc[0]) * cell_area_m2
-            assert area == pytest.approx(polygon.area)
+            assert np.sum(out["coverage"].iloc[0]) == pytest.approx(polygon.area)
 
 
 @pytest.mark.parametrize("band", [False, True])
@@ -1062,11 +1094,8 @@ def test_custom_spatial_dimension_names(gridded: bool, band: bool) -> None:
         geometry=[shapely.box(1000, 1000, 1300, 1200), shapely.Point(2050, 2050)],
         crs="EPSG:3035",
     )
-    out, _, _, cell_area_m2 = VectorExposure(
-        hazard, features, gridded=gridded, disable_progress=True
-    )
-    assert cell_area_m2 == pytest.approx(100 * 100)
-    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6)
+    out, _, _ = VectorExposure(hazard, features, gridded=gridded, disable_progress=True)
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(300 * 200)
     assert list(out["values"].iloc[1]) == [1.0]
 
 
@@ -1085,8 +1114,8 @@ def test_metric_crs_without_epsg_code() -> None:
     out = _overlay_raster_vector(
         hazard, features, hazard.rio.crs, disable_progress=True
     )
-    # coverage in cells of the projected raster: 300 x 200 m is 6 cells
-    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6)
+    # covered area in m², not taken as lon/lat
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(300 * 200)
 
 
 US_FOOT = 1200 / 3937  # metres per US survey foot
@@ -1132,10 +1161,8 @@ def test_raster_hazard_in_feet() -> None:
         geometry=[shapely.box(1030, 1040, 1330, 1240), line],  # 300 x 200 ft
         crs="EPSG:2263",
     )
-    out, _, _, cell_area_m2 = VectorExposure(hazard, features, disable_progress=True)
-    assert cell_area_m2 == pytest.approx(100 * 100 * US_FOOT**2)
-    area_m2 = np.sum(out["coverage"].iloc[0]) * cell_area_m2
-    assert area_m2 == pytest.approx(300 * 200 * US_FOOT**2)
+    out, _, _ = VectorExposure(hazard, features, disable_progress=True)
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(300 * 200 * US_FOOT**2)
     assert np.sum(out["coverage"].iloc[1]) == pytest.approx(1000 * US_FOOT)
 
 
@@ -1214,7 +1241,7 @@ def test_exposure_in_other_custom_crs_is_reprojected() -> None:
     out = _overlay_raster_vector(
         hazard, features, hazard.rio.crs, disable_progress=True
     )
-    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6, rel=1e-3)
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(300 * 200, rel=1e-3)
 
 
 def test_unsupported_geometry_type_raises() -> None:
@@ -1250,7 +1277,7 @@ def test_raster_with_extra_dimension_raises() -> None:
     out = _overlay_raster_vector(
         one_band, features, pyproj.CRS(3035), disable_progress=True
     )
-    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(6)
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(300 * 200)
     assert list(out["values"].iloc[1]) == [1.0]
 
     two_bands = xr.concat([_small_raster(), _small_raster()], dim="band")
@@ -1369,18 +1396,18 @@ def test_rasterio_dataset_is_read_as_opened(tmp_path: Path) -> None:
     )
     # overview level 0 has 200 m cells
     with rasterio.open(tmp_path / "hazard.tif", OVERVIEW_LEVEL=0) as src:
-        out, _, _, cell_area_m2 = VectorExposure(src, features, disable_progress=True)
-    assert cell_area_m2 == pytest.approx(200 * 200)
-    assert np.sum(out["coverage"].iloc[0]) * cell_area_m2 == pytest.approx(400 * 200)
+        out, _, _ = VectorExposure(src, features, disable_progress=True)
+    assert len(out["coverage"].iloc[0]) == 2  # two 200 m cells
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(400 * 200)
 
     # a raster that only exists in memory
     with (
         rasterio.io.MemoryFile((tmp_path / "hazard.tif").read_bytes()) as memfile,
         memfile.open() as src,
     ):
-        out, _, _, cell_area_m2 = VectorExposure(src, features, disable_progress=True)
-    assert cell_area_m2 == pytest.approx(100 * 100)
-    assert np.sum(out["coverage"].iloc[0]) * cell_area_m2 == pytest.approx(400 * 200)
+        out, _, _ = VectorExposure(src, features, disable_progress=True)
+    assert len(out["coverage"].iloc[0]) == 8  # eight 100 m cells
+    assert np.sum(out["coverage"].iloc[0]) == pytest.approx(400 * 200)
 
 
 def test_warped_vrt_reprojects() -> None:
@@ -1392,19 +1419,16 @@ def test_warped_vrt_reprojects() -> None:
     features["object_type"] = "house"
 
     def exposed_area(hazard: Path | rasterio.vrt.WarpedVRT) -> tuple:
-        out, _, crs, cell_area_m2 = VectorExposure(
-            hazard, features, disable_progress=True
-        )
-        return crs, cell_area_m2, out["coverage"].map(np.sum).sum() * cell_area_m2
+        out, _, crs = VectorExposure(hazard, features, disable_progress=True)
+        return crs, out["coverage"].map(np.sum).sum()
 
-    _, _, expected = exposed_area(hazard_path)
+    _, expected = exposed_area(hazard_path)
     with (
         rasterio.open(hazard_path) as src,
         rasterio.vrt.WarpedVRT(src, crs="EPSG:32631") as vrt,
     ):
-        crs, cell_area_m2, area = exposed_area(vrt)
+        crs, area = exposed_area(vrt)
     assert crs == rasterio.crs.CRS.from_epsg(32631)
-    assert cell_area_m2 == pytest.approx(25, rel=0.01)  # 5 m cells, resampled
     assert area == pytest.approx(expected, rel=1e-3)
 
 
@@ -1664,7 +1688,7 @@ def test_lines_on_rotated_pole_grid_are_measured_in_real_lonlat() -> None:
     line = shapely.LineString([(5.6, 52.3), (5.6, 52.8), (6.4, 52.8)])
     centre = gpd.GeoSeries([line], crs="EPSG:4326").to_crs(rotated).iloc[0].centroid
     hazard = _lonlat_raster(centre.x - 3, centre.y - 3, 55, res=0.11, crs=rotated)
-    out, _, _, _ = VectorExposure(
+    out, _, _ = VectorExposure(
         hazard,
         gpd.GeoDataFrame(geometry=[line], crs="EPSG:4326"),
         disable_progress=True,
