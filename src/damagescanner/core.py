@@ -3,7 +3,7 @@
 Copyright (C) 2019-2026 Elco Koks & Jens de Bruijn. Released under the GNU General Public License v3.0.
 """
 
-import warnings
+import numbers
 from pathlib import Path
 from typing import Any
 
@@ -404,7 +404,7 @@ class DamageScanner(object):
                 "Risk needs hazard maps for at least two return periods, "
                 f"got {list(hazard_dict)}."
             )
-        if any(rp <= 0 for rp in hazard_dict):
+        if any(not isinstance(rp, numbers.Real) or rp <= 0 for rp in hazard_dict):
             raise ValueError(
                 f"Return periods must be positive numbers of years, got {list(hazard_dict)}."
             )
@@ -461,13 +461,6 @@ class DamageScanner(object):
                 columns=["tot_risk"],
             )
 
-            if risk.tot_risk.min() < 0:
-                warnings.warn(
-                    "Some features have a negative risk: their damage decreases "
-                    "for rarer events. Check that each return period has the "
-                    "right hazard map."
-                )
-
             # Save the risk to the largest RP
             largest_rp.columns = largest_rp.columns.get_level_values(1)
             largest_rp = largest_rp.drop("damage", axis=1)
@@ -506,13 +499,6 @@ class DamageScanner(object):
                 collect_risks[curve] = subrisk.apply(
                     lambda x: np.trapezoid(y=x[RP_list][::-1], x=RPS[::-1]), axis=1
                 ).values
-
-                if (collect_risks[curve] < 0).any():
-                    warnings.warn(
-                        f"Some features have a negative risk for curve set {curve}: "
-                        "their damage decreases for rarer events. Check that each "
-                        "return period has the right hazard map."
-                    )
 
             all_risks = pd.DataFrame.from_dict(collect_risks)
 
