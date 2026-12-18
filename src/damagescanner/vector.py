@@ -15,9 +15,7 @@ import rioxarray  # noqa: F401  (registers the .rio accessor)
 import shapely
 import xarray as xr
 from exactextract import exact_extract
-from pyproj import Geod
 from rasterio.windows import Window
-from shapely.geometry import LineString, Point
 from tqdm import tqdm
 from xarray.core import indexing
 
@@ -73,36 +71,6 @@ def _empty_lists(index: pd.Index) -> pd.Series:
         Series of empty lists.
     """
     return pd.Series([[] for _ in index], index=index, dtype=object)
-
-
-def _convert_to_meters(feature: pd.Series) -> list[float]:
-    """
-    Convert coverage length to meters for each row with LineString geometries.
-
-    Args:
-        feature: A GeoSeries row containing geometry and coverage fields.
-
-    Returns:
-        Coverage values in meters.
-    """
-    line_string = feature.geometry
-
-    # only continue if geometry is a line
-    if line_string.geom_type not in ["LineString", "MultiLineString"]:
-        return feature.coverage
-
-    if line_string.geom_type == "MultiLineString":
-        line_string = line_string.geoms[0]
-
-    geod = Geod(ellps="WGS84")
-    coverage_meters = []
-    for cover in feature.coverage:
-        new_for_length = LineString(
-            [Point(line_string.coords[0]), line_string.interpolate(cover)]
-        )
-        coverage_meters.append(geod.geometry_length(new_for_length))
-
-    return coverage_meters
 
 
 def _iter_raster_tiles(
@@ -215,6 +183,108 @@ def _sample_points(
     return values
 
 
+def _geodesic_and_planar_lengths(
+    lines: np.ndarray, crs: pyproj.CRS
+) -> tuple[np.ndarray, np.ndarray]:
+    """Geodesic length (m) and planar length (degrees) of lon/lat line geometries.
+
+    Every segment between two vertices is measured on the ellipsoid of the CRS.
+    Parts of multi-part geometries are measured separately, and geometries that
+    are not lines (such as points where a line touches a cell) count as zero.
+
+    Args:
+        lines: Line geometries in the coordinates of ``crs``.
+        crs: Geographic CRS of the coordinates, possibly rotated.
+
+    Returns:
+        Geodesic length in metres and planar length in CRS units, per geometry.
+    """
+    crs = pyproj.CRS.from_user_input(crs)
+    parts, geometry_of_part = shapely.get_parts(lines, return_index=True)
+    is_line = np.isin(shapely.get_type_id(parts), [1, 2])  # LineString, LinearRing
+    parts, geometry_of_part = parts[is_line], geometry_of_part[is_line]
+    coords, part_of_coord = shapely.get_coordinates(parts, return_index=True)
+    same_part = part_of_coord[1:] == part_of_coord[:-1]
+    start, end = coords[:-1][same_part], coords[1:][same_part]
+    geometry_of_segment = geometry_of_part[part_of_coord[:-1][same_part]]
+
+    planar = np.hypot(*(end - start).T)
+    if crs.is_derived and crs.source_crs is not None:
+        # e.g. a rotated pole grid: measure in the real lon/lat of its base CRS
+        to_lonlat = pyproj.Transformer.from_crs(crs, crs.source_crs, always_xy=True)
+        start = np.column_stack(to_lonlat.transform(*start.T))
+        end = np.column_stack(to_lonlat.transform(*end.T))
+    _, _, geodesic = crs.get_geod().inv(*start.T, *end.T)
+
+    n = len(lines)
+    return (
+        np.bincount(geometry_of_segment, weights=geodesic, minlength=n),
+        np.bincount(geometry_of_segment, weights=planar, minlength=n),
+    )
+
+
+def _line_lengths_in_metres(
+    lines: np.ndarray,
+    coverage: list[np.ndarray],
+    center_x: list[np.ndarray],
+    center_y: list[np.ndarray],
+    resolution: tuple[float, float],
+    crs: pyproj.CRS,
+) -> list[np.ndarray]:
+    """Convert the length of lines in each cell of a lon/lat raster to metres.
+
+    exactextract gives the length of a line in each cell in degrees. A degree to
+    the east is shorter than a degree to the north away from the equator, so the
+    length in each cell is scaled by the ratio of the geodesic length to the
+    length in degrees of the part of the line inside that cell. Scaling the
+    length from exactextract, rather than replacing it, keeps a line that runs
+    along a cell border in only the cell where exactextract counted it.
+
+    Args:
+        lines: One line geometry per feature.
+        coverage: Length in degrees in each cell, per feature.
+        center_x: Longitude of the centre of each cell, per feature.
+        center_y: Latitude of the centre of each cell, per feature.
+        resolution: Cell size in degrees, as (x, y).
+        crs: Geographic CRS of the raster.
+
+    Returns:
+        Length in metres in each cell, per feature.
+    """
+    cells_per_line = np.array([len(c) for c in coverage])
+    if cells_per_line.sum() == 0:
+        return [np.asarray(c, dtype=float) for c in coverage]
+
+    line_of_cell = np.repeat(np.arange(len(lines)), cells_per_line)
+    half_x, half_y = abs(resolution[0]) / 2, abs(resolution[1]) / 2
+    cx, cy = np.concatenate(center_x), np.concatenate(center_y)
+    cells = shapely.box(cx - half_x, cy - half_y, cx + half_x, cy + half_y)
+    pieces = shapely.intersection(lines[line_of_cell], cells)
+
+    geodesic, planar = _geodesic_and_planar_lengths(pieces, crs)
+    ratio = np.divide(
+        geodesic, planar, out=np.full(len(pieces), np.nan), where=planar > 0
+    )
+
+    # a cell where clipping finds no length, e.g. a line touching its corner,
+    # gets the ratio of the whole line
+    missing = np.isnan(ratio)
+    if missing.any():
+        needed = np.unique(line_of_cell[missing])
+        line_geodesic, line_planar = _geodesic_and_planar_lengths(lines[needed], crs)
+        line_ratio = np.zeros(len(lines))
+        line_ratio[needed] = np.divide(
+            line_geodesic,
+            line_planar,
+            out=np.zeros(len(needed)),
+            where=line_planar > 0,
+        )
+        ratio[missing] = line_ratio[line_of_cell[missing]]
+
+    metres = np.concatenate(coverage).astype(float) * ratio
+    return np.split(metres, np.cumsum(cells_per_line)[:-1])
+
+
 def _extract(
     hazard: xr.Dataset | xr.DataArray,
     features: gpd.GeoDataFrame,
@@ -225,7 +295,9 @@ def _extract(
     Extract the cells covered by each feature with exactextract.
 
     On geographic rasters the coverage of polygons is the covered area in m²
-    (spherical cell area). For lines, coverage is the length in each cell.
+    (spherical cell area) and the coverage of lines the length in metres in each
+    cell. On projected rasters, coverage is a fraction of a cell for polygons and
+    a length in CRS units for lines.
 
     Args:
         hazard: Hazard raster.
@@ -237,8 +309,11 @@ def _extract(
         DataFrame with `coverage` and `values` lists, indexed like `features`.
     """
     ops = ["coverage", "values"]
+    is_line = features.geom_type.isin(["LineString", "MultiLineString"])
     if geographic:
         ops.append("area_m2=coverage(coverage_weight=area_spherical_m2)")
+        if is_line.any():
+            ops += ["center_x", "center_y"]
     result = exact_extract(
         hazard, features[["geometry"]], ops, output="pandas", strategy=strategy
     )
@@ -246,6 +321,20 @@ def _extract(
     if geographic:
         is_polygon = features.geom_type.isin(["Polygon", "MultiPolygon"])
         result.loc[is_polygon, "coverage"] = result.loc[is_polygon, "area_m2"]
+        if is_line.any():
+            lines = result.loc[is_line]
+            result.loc[is_line, "coverage"] = pd.Series(
+                _line_lengths_in_metres(
+                    features.geometry.values[is_line.to_numpy()],
+                    list(lines["coverage"]),
+                    list(lines["center_x"]),
+                    list(lines["center_y"]),
+                    hazard.rio.resolution(),
+                    hazard.rio.crs,
+                ),
+                index=lines.index,
+            )
+            result = result.drop(columns=["center_x", "center_y"])
         result = result.drop(columns="area_m2")
     return result.map(np.ndarray.tolist)
 
@@ -405,14 +494,9 @@ def _overlay_raster_vector(
     if not return_full:
         features = features[features["values"].map(len) > 0]
 
-    # line coverage is a length in CRS units; convert it to metres
-    if geographic:
-        tqdm.pandas(desc="convert coverage to meters", disable=disable_progress)
-
-        features.loc[:, "coverage"] = features.progress_apply(
-            lambda feature: _convert_to_meters(feature), axis=1
-        )
-    elif (metres_per_unit := _metres_per_unit(hazard_crs)) != 1:
+    # on projected rasters line coverage is a length in CRS units; convert it to
+    # metres (on geographic rasters _extract already gives metres)
+    if not geographic and (metres_per_unit := _metres_per_unit(hazard_crs)) != 1:
         is_line = features.geom_type.isin(["LineString", "MultiLineString"])
         features["coverage"] = [
             [length * metres_per_unit for length in coverage] if line else coverage
